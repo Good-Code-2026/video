@@ -1,0 +1,286 @@
+name: Video Analysis (CPU / Distributed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Public HTTPS direct-download URL. Leave empty to use repository secret VIDEO_URL."
+        required: false
+        type: string
+      content_profile:
+        description: "Expected content type; affects face-count defaults."
+        required: true
+        type: choice
+        options: [talking_head, general, tutorial, product_demo]
+        default: talking_head
+      analysis_mode:
+        description: "Sampling density: fast=2 fps, balanced=5 fps, deep=8 fps."
+        required: true
+        type: choice
+        options: [fast, balanced, deep]
+        default: balanced
+      max_workers:
+        description: "Maximum parallel analysis workers (actual count scales with video duration)."
+        required: true
+        type: choice
+        options: ['2', '3', '4', '5']
+        default: '3'
+      detect_faces:
+        description: "Run MediaPipe face detection and landmarks."
+        required: true
+        type: boolean
+        default: true
+      export_landmarks:
+        description: "Include raw 478-point landmarks in render_metadata.json (larger output)."
+        required: true
+        type: boolean
+        default: false
+      audio_metrics:
+        description: "Measure basic audio levels with FFmpeg (not speech recognition)."
+        required: true
+        type: boolean
+        default: true
+      transcribe_speech:
+        description: "Optional speech-to-text using Faster-Whisper CPU (not an LLM)."
+        required: true
+        type: boolean
+        default: false
+      transcript_language:
+        description: "Whisper language code, e.g. fa, en, or auto."
+        required: true
+        type: string
+        default: auto
+      asr_model:
+        description: "CPU transcription model; base is the balanced default."
+        required: true
+        type: choice
+        options: [tiny, base, small]
+        default: base
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Download, inspect, proxy and plan segments
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      matrix: ${{ steps.prepare.outputs.matrix }}
+      has_audio: ${{ steps.prepare.outputs.has_audio }}
+      duration_seconds: ${{ steps.prepare.outputs.duration_seconds }}
+      worker_count: ${{ steps.prepare.outputs.worker_count }}
+    env:
+      VIDEO_URL: ${{ secrets.VIDEO_URL != '' && secrets.VIDEO_URL || inputs.video_url }}
+      VIDEO_ALLOWED_HOSTS: ${{ vars.VIDEO_ALLOWED_HOSTS }}
+      MAX_INPUT_BYTES: ${{ vars.MAX_INPUT_BYTES }}
+      CONTENT_PROFILE: ${{ inputs.content_profile }}
+      ANALYSIS_MODE: ${{ inputs.analysis_mode }}
+      MAX_WORKERS: ${{ inputs.max_workers }}
+      DETECT_FACES: ${{ inputs.detect_faces }}
+      EXPORT_LANDMARKS: ${{ inputs.export_landmarks }}
+      AUDIO_METRICS: ${{ inputs.audio_metrics }}
+      TRANSCRIBE_SPEECH: ${{ inputs.transcribe_speech }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ffmpeg
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install analysis dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+
+      - name: Prepare video and generate matrix
+        id: prepare
+        run: python scripts/prepare_video.py
+
+      - name: Upload analysis inputs
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: analysis-inputs-${{ github.run_id }}
+          path: |
+            work/analysis_proxy.mp4
+            work/meta.json
+            work/scenes.json
+            work/keyframes/**
+            work/face_landmarker.task
+            work/audio.wav
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 2
+
+  analyze:
+    name: Analyze segment ${{ matrix.segment }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      CONTENT_PROFILE: ${{ inputs.content_profile }}
+      DETECT_FACES: ${{ inputs.detect_faces }}
+      EXPORT_LANDMARKS: ${{ inputs.export_landmarks }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install analysis dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+
+      - name: Download prepared proxy and model
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: analysis-inputs-${{ github.run_id }}
+          path: work
+
+      - name: Analyze assigned segment
+        run: >-
+          python scripts/analyze_segment.py
+          --input work/analysis_proxy.mp4
+          --meta work/meta.json
+          --model work/face_landmarker.task
+          --segment "${{ matrix.segment }}"
+          --start-frame "${{ matrix.start_frame }}"
+          --end-frame "${{ matrix.end_frame }}"
+          --detect-faces "$DETECT_FACES"
+          --export-landmarks "$EXPORT_LANDMARKS"
+          --profile "$CONTENT_PROFILE"
+          --out out
+
+      - name: Upload segment result
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: analysis-segment-${{ matrix.segment }}
+          path: out/segment-*.json
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 3
+
+  transcribe:
+    name: Optional speech-to-text
+    needs: prepare
+    if: ${{ inputs.transcribe_speech && needs.prepare.outputs.has_audio == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-asr.txt
+
+      - name: Download extracted audio
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: analysis-inputs-${{ github.run_id }}
+          path: work
+
+      - name: Install Faster-Whisper
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-asr.txt
+
+      - name: Transcribe speech
+        run: >-
+          python scripts/transcribe.py
+          --audio work/audio.wav
+          --model "${{ inputs.asr_model }}"
+          --language "${{ inputs.transcript_language }}"
+          --out out/transcript.json
+
+      - name: Upload transcript
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: speech-transcript
+          path: out/transcript.json
+          if-no-files-found: error
+          retention-days: 3
+
+  merge:
+    name: Merge analysis and publish report
+    needs: [prepare, analyze, transcribe]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.analyze.result == 'success' &&
+      (needs.transcribe.result == 'success' || needs.transcribe.result == 'skipped' || needs.transcribe.result == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Download preparation files
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: analysis-inputs-${{ github.run_id }}
+          path: work
+
+      - name: Download segment results
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: analysis-segment-*
+          path: segments
+          merge-multiple: true
+
+      - name: Download transcript when available
+        if: ${{ needs.transcribe.result == 'success' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: speech-transcript
+          path: transcript
+
+      - name: Merge into LLM and render packages
+        run: python scripts/merge_results.py --input work --segments segments --transcript transcript/transcript.json --out final
+
+      - name: Add summary to workflow run
+        run: cat /tmp/analysis-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload final analysis package
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: video-analysis-${{ github.run_id }}
+          path: |
+            final/**
+            work/meta.json
+            work/scenes.json
+            work/keyframes/**
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7

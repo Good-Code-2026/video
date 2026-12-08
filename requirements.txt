@@ -1,0 +1,6 @@
+# Python 3.11 CPU-only analysis environment
+numpy==1.26.4
+mediapipe==0.10.21
+opencv-contrib-python==4.10.0.84
+scenedetect==0.6.4
+requests==2.32.5
