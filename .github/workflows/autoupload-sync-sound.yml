@@ -38,7 +38,8 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ github.event.release.tag_name }}"
-          ASSET_NAME=$(gh release view "$TAG" --json assets -jq '.assets[0].name')
+          # استفاده از --jq به جای -jq
+          ASSET_NAME=$(gh release view "$TAG" --json assets --jq '.assets[0].name')
           echo "Asset: $ASSET_NAME"
           echo "ASSET_NAME=$ASSET_NAME" >> "$GITHUB_ENV"
           mkdir -p work
@@ -60,7 +61,7 @@ jobs:
           echo "Video: $VIDEO"
           echo "Transcript: $TRANSCRIPT"
 
-          # استخراج صدا 16kHz mono (ورودی Wav2Vec2)
+          # استخراج صدا 16kHz mono برای Wav2Vec2
           ffmpeg -y -i "$VIDEO" -vn -ac 1 -ar 16000 audio.wav 2>/dev/null
 
           # اجرای هم‌ترازی اجباری
@@ -69,7 +70,6 @@ jobs:
             --transcript "$TRANSCRIPT" \
             --output "$TRANSCRIPT"
 
-          # پاکسازی فایل صوتی موقت
           rm -f audio.wav
 
           # ساخت zip جدید با همان نام (بدون فشرده‌سازی)
@@ -85,7 +85,7 @@ jobs:
           TAG="${{ github.event.release.tag_name }}"
           REPO="${{ github.repository }}"
 
-          # دریافت ID asset قدیمی
+          # دریافت ID asset قدیمی با gh api (روش استاندارد جایگزینی)
           ASSET_ID=$(gh api "repos/$REPO/releases/tags/$TAG" \
             --jq ".assets[] | select(.name == \"$ASSET_NAME\") | .id")
 
@@ -96,10 +96,8 @@ jobs:
           echo "Deleting old asset id=$ASSET_ID ..."
           gh api --method DELETE "repos/$REPO/releases/assets/$ASSET_ID"
 
-          # مکث کوتاه برای جلوگیری از تداخل سرور
           sleep 2
 
-          # آپلود مجدد با همان نام → همان browser_download_url
           echo "Uploading new asset: $ASSET_NAME ..."
           gh release upload "$TAG" "work/$ASSET_NAME"
 
