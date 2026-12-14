@@ -1,0 +1,107 @@
+name: Word-align transcript in release
+
+on:
+  release:
+    types: [published]
+    tags:
+      - 'auto-upload-*'
+
+permissions:
+  contents: write
+
+jobs:
+  align:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg unzip zip
+
+      - name: Install Python deps
+        run: |
+          pip install --no-cache-dir torch torchaudio
+
+      - name: Download release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.release.tag_name }}"
+          ASSET_NAME=$(gh release view "$TAG" --json assets -jq '.assets[0].name')
+          echo "Asset: $ASSET_NAME"
+          echo "ASSET_NAME=$ASSET_NAME" >> "$GITHUB_ENV"
+          mkdir -p work
+          gh release download "$TAG" --pattern "$ASSET_NAME" --dir work
+
+      - name: Extract, align, and re-zip
+        run: |
+          set -euo pipefail
+          cd work
+          unzip -o "$ASSET_NAME" -d extracted
+          cd extracted
+
+          VIDEO=$(find . -maxdepth 1 \( -name '*.mp4' -o -name '*.mkv' -o -name '*.webm' -o -name '*.mov' \) | head -n1)
+          TRANSCRIPT=$(find . -maxdepth 1 -name 'video.transcript.json' | head -n1)
+          if [ -z "$VIDEO" ] || [ -z "$TRANSCRIPT" ]; then
+            echo "ERROR: video or transcript not found in zip"
+            exit 1
+          fi
+          echo "Video: $VIDEO"
+          echo "Transcript: $TRANSCRIPT"
+
+          # استخراج صدا 16kHz mono (ورودی Wav2Vec2)
+          ffmpeg -y -i "$VIDEO" -vn -ac 1 -ar 16000 audio.wav 2>/dev/null
+
+          # اجرای هم‌ترازی اجباری
+          python "$GITHUB_WORKSPACE/align.py" \
+            --audio audio.wav \
+            --transcript "$TRANSCRIPT" \
+            --output "$TRANSCRIPT"
+
+          # پاکسازی فایل صوتی موقت
+          rm -f audio.wav
+
+          # ساخت zip جدید با همان نام (بدون فشرده‌سازی)
+          cd ..
+          rm -f "../$ASSET_NAME"
+          ( cd extracted && zip -0 -r "../$ASSET_NAME" . )
+
+      - name: Replace release asset (same name → same URL)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.release.tag_name }}"
+          REPO="${{ github.repository }}"
+
+          # دریافت ID asset قدیمی
+          ASSET_ID=$(gh api "repos/$REPO/releases/tags/$TAG" \
+            --jq ".assets[] | select(.name == \"$ASSET_NAME\") | .id")
+
+          if [ -z "$ASSET_ID" ]; then
+            echo "ERROR: old asset not found on release $TAG"
+            exit 1
+          fi
+          echo "Deleting old asset id=$ASSET_ID ..."
+          gh api --method DELETE "repos/$REPO/releases/assets/$ASSET_ID"
+
+          # مکث کوتاه برای جلوگیری از تداخل سرور
+          sleep 2
+
+          # آپلود مجدد با همان نام → همان browser_download_url
+          echo "Uploading new asset: $ASSET_NAME ..."
+          gh release upload "$TAG" "work/$ASSET_NAME"
+
+          echo "Done. URL unchanged:"
+          echo "https://github.com/$REPO/releases/download/$TAG/$ASSET_NAME"
