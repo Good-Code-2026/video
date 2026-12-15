@@ -7,6 +7,10 @@ on:
         description: "Hub job id"
         required: true
         type: string
+      output_asset_id:
+        description: Hub output Asset ID
+        required: true
+        type: string
       project_url:
         description: "Signed URL to download project zip"
         required: true
@@ -37,14 +41,6 @@ on:
         description: "Extra remotion render args (optional)"
         required: false
         type: string
-      callback_url:
-        description: "Hub callback URL for this job"
-        required: false
-        type: string
-      callback_token:
-        description: "Hub API token for callback/upload"
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -53,24 +49,88 @@ jobs:
   render:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
     steps:
+      - name: Validate trusted Hub and signed source URLs
+        env:
+          HUB_URL_TO_VALIDATE: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          JOB_ID_TO_VALIDATE: ${{ inputs.job_id }}
+          OUTPUT_ASSET_ID_TO_VALIDATE: ${{ inputs.output_asset_id }}
+          PROJECT_URL_TO_VALIDATE: ${{ inputs.project_url }}
+          SOURCE_URL_TO_VALIDATE: ${{ inputs.source_url }}
+          INPUTS_JSON_TO_VALIDATE: ${{ inputs.inputs_json }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYVALIDATE'
+          import ipaddress, json, os, re, sys
+          from urllib.parse import urlsplit
+          base = urlsplit(os.environ.get('HUB_URL_TO_VALIDATE', '').strip())
+          if base.scheme != 'https' or not base.hostname or base.username or base.password or base.path not in ('', '/') or base.query or base.fragment:
+              sys.exit('Configure the HUB_PUBLIC_BASE_URL Actions variable as a trusted HTTPS origin')
+          host = (base.hostname or '').lower()
+          try:
+              address = ipaddress.ip_address(host)
+              is_local_ip = address.is_loopback or address.is_unspecified or bool(address.ipv4_mapped and address.ipv4_mapped.is_loopback)
+          except ValueError:
+              is_local_ip = False
+          if host == 'localhost' or host.endswith('.localhost') or is_local_ip:
+              sys.exit('HUB_PUBLIC_BASE_URL must be the public Hub hostname, not localhost or a loopback IP')
+          for name in ('JOB_ID_TO_VALIDATE', 'OUTPUT_ASSET_ID_TO_VALIDATE'):
+              if not re.fullmatch(r'[A-Za-z0-9_-]{3,100}', os.environ.get(name, '')):
+                  sys.exit(f'{name} is invalid')
+          def check(url, prefix):
+              if not url:
+                  return
+              parsed = urlsplit(url)
+              if parsed.scheme != 'https' or parsed.hostname != base.hostname or parsed.port != base.port or not parsed.path.startswith(prefix) or parsed.username or parsed.password:
+                  sys.exit('Render input URL must be a signed Hub URL on the trusted HTTPS origin')
+          check(os.environ.get('PROJECT_URL_TO_VALIDATE', ''), '/dl/project/')
+          check(os.environ.get('SOURCE_URL_TO_VALIDATE', ''), '/dl/asset/')
+          raw = os.environ.get('INPUTS_JSON_TO_VALIDATE', '').strip()
+          if raw:
+              items = json.loads(raw)
+              if not isinstance(items, list) or len(items) > 20:
+                  sys.exit('inputs_json must be an array with at most 20 entries')
+              for item in items:
+                  if not isinstance(item, dict):
+                      sys.exit('Every input asset must be a JSON object')
+                  check(str(item.get('url') or ''), '/dl/asset/')
+          PYVALIDATE
+      - name: Register GitHub run with Media Hub
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          : "${HUB_API_TOKEN:?Missing HUB_API_TOKEN secret}"
+          payload=$(python3 -c 'import json,os; print(json.dumps({"result":{"github_run_id":os.environ["GITHUB_RUN_ID"]}},separators=(",",":")))')
+          response=$(curl -fsSL --max-time 20 -X POST \
+            -H "Authorization: Bearer ${HUB_API_TOKEN}" \
+            -H 'Content-Type: application/json' \
+            --data "$payload" \
+            "${HUB_BASE_URL%/}/api/callback/jobs/${JOB_ID}")
+          python3 -c 'import json,sys; d=json.load(sys.stdin); j=d.get("job") or {}; s=j.get("status"); sys.exit("Hub job is not active: "+str(s) if s not in ("running","waiting_callback") else 0)' <<<"$response"
       - name: Checkout encrypted scripts bundle
         uses: actions/checkout@v4
         with:
           sparse-checkout: |
             .github/hub-render-scripts.tar.gz.enc
           sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Run encrypted render script
         id: run_script
         env:
           HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
           JOB_ID: ${{ inputs.job_id }}
+          OUTPUT_ASSET_ID: ${{ inputs.output_asset_id }}
           PROJECT_URL: ${{ inputs.project_url }}
           SOURCE_URL: ${{ inputs.source_url }}
           INPUTS_JSON: ${{ inputs.inputs_json }}
@@ -78,12 +138,15 @@ jobs:
           PROPS_JSON: ${{ inputs.props_json }}
           OUTPUT_NAME: ${{ inputs.output_name }}
           REMOTION_ARGS: ${{ inputs.remotion_args }}
-          CALLBACK_URL: ${{ inputs.callback_url }}
-          CALLBACK_TOKEN: ${{ inputs.callback_token != '' && inputs.callback_token || secrets.HUB_API_TOKEN }}
+          HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          CALLBACK_TOKEN: ${{ secrets.HUB_API_TOKEN }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           : "${HUB_SCRIPTS_PASSWORD:?Missing HUB_SCRIPTS_PASSWORD secret}"
+          : "${CALLBACK_TOKEN:?Missing HUB_API_TOKEN secret}"
+          CALLBACK_URL="${HUB_BASE_URL%/}/api/callback/jobs/${JOB_ID}"
+          export CALLBACK_URL
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
             -in .github/hub-render-scripts.tar.gz.enc \
             -out /tmp/hub-render-scripts.tar.gz \
@@ -91,23 +154,27 @@ jobs:
           mkdir -p /tmp/hub-scripts
           tar -xzf /tmp/hub-render-scripts.tar.gz -C /tmp/hub-scripts
           chmod +x /tmp/hub-scripts/render-remotion.sh
+          unset HUB_SCRIPTS_PASSWORD
           bash /tmp/hub-scripts/render-remotion.sh
 
       - name: Report failure to hub
-        if: failure() && inputs.callback_url != ''
+        if: failure()
         env:
-          CALLBACK_URL: ${{ inputs.callback_url }}
-          CALLBACK_TOKEN: ${{ inputs.callback_token != '' && inputs.callback_token || secrets.HUB_API_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
+          HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          CALLBACK_TOKEN: ${{ secrets.HUB_API_TOKEN }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
+          CALLBACK_URL="${HUB_BASE_URL%/}/api/callback/jobs/${JOB_ID}"
           curl -sS -X POST \
             -H "Authorization: Bearer ${CALLBACK_TOKEN}" \
             -H "Content-Type: application/json" \
             -d "{\"status\":\"failed\",\"error\":\"GitHub Actions render failed (see Actions logs)\",\"result\":{\"github_run_id\":\"${GITHUB_RUN_ID}\"}}" \
-            "${CALLBACK_URL}" || true
+            "${CALLBACK_URL}/complete" || true
 
       - name: Upload artifact (backup)
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: remotion-render-${{ inputs.job_id }}

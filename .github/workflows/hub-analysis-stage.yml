@@ -1,0 +1,315 @@
+name: Hub Stage 2 (alignment and/or local analysis)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Media Hub job ID
+        required: true
+        type: string
+      asset_id:
+        description: Source Media Hub Asset ID
+        required: true
+        type: string
+      output_asset_id:
+        description: Analysis output Asset ID
+        required: true
+        type: string
+      transcript_asset_id:
+        description: Reviewed transcript draft Asset ID (empty when alignment is not selected)
+        required: false
+        type: string
+      transcript_filename:
+        description: Immutable saved transcript revision filename
+        required: false
+        type: string
+      transcript_revision:
+        description: User-saved transcript revision
+        required: false
+        type: string
+      transcript_language:
+        description: BCP-47 language code from the saved transcript
+        required: false
+        type: string
+      include_visual:
+        description: Run local sampled scene and visual-metric analysis
+        required: true
+        type: boolean
+        default: false
+      align_transcript:
+        description: Align the saved, user-edited transcript (does not run ASR)
+        required: true
+        type: boolean
+        default: false
+      detect_faces:
+        description: Run local sampled MediaPipe face detection
+        required: true
+        type: boolean
+        default: false
+      detect_pose:
+        description: Run opt-in local MediaPipe Pose Landmarker
+        required: true
+        type: boolean
+        default: false
+      analysis_mode:
+        description: Visual sampling density (fast 2 fps, balanced 5 fps, deep 8 fps)
+        required: true
+        type: choice
+        options: [fast, balanced, deep]
+        default: balanced
+
+permissions:
+  contents: read
+
+jobs:
+  stage-2:
+    name: Run only the selected Stage 2 work
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+    steps:
+      - name: Validate trusted Hub URL and job ID
+        env:
+          HUB_URL_TO_VALIDATE: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          JOB_ID_TO_VALIDATE: ${{ inputs.job_id }}
+          ASSET_ID_TO_VALIDATE: ${{ inputs.asset_id }}
+          OUTPUT_ASSET_ID_TO_VALIDATE: ${{ inputs.output_asset_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYVALIDATE'
+          import ipaddress, os, re, sys
+          from urllib.parse import urlsplit
+          raw = os.environ.get('HUB_URL_TO_VALIDATE', '').strip()
+          url = urlsplit(raw)
+          if url.scheme != 'https' or not url.hostname or url.username or url.password or url.path not in ('', '/') or url.query or url.fragment:
+              sys.exit('HUB_PUBLIC_BASE_URL Actions variable must be an HTTPS origin without credentials, path, query, or fragment')
+          host = (url.hostname or '').lower()
+          try:
+              address = ipaddress.ip_address(host)
+              is_local_ip = address.is_loopback or address.is_unspecified or bool(address.ipv4_mapped and address.ipv4_mapped.is_loopback)
+          except ValueError:
+              is_local_ip = False
+          if host == 'localhost' or host.endswith('.localhost') or is_local_ip:
+              sys.exit('HUB_PUBLIC_BASE_URL must be the public Hub hostname, not localhost or a loopback IP')
+          for name in ('JOB_ID_TO_VALIDATE', 'ASSET_ID_TO_VALIDATE', 'OUTPUT_ASSET_ID_TO_VALIDATE'):
+              value = os.environ.get(name, '')
+              if not re.fullmatch(r'[A-Za-z0-9_-]{3,100}', value):
+                  sys.exit(f'{name} is invalid')
+          PYVALIDATE
+      - name: Validate reviewed transcript input
+        if: ${{ inputs.align_transcript }}
+        env:
+          TRANSCRIPT_ASSET_ID_TO_VALIDATE: ${{ inputs.transcript_asset_id }}
+          TRANSCRIPT_FILENAME_TO_VALIDATE: ${{ inputs.transcript_filename }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYVALIDATE'
+          import os, re, sys
+          if not re.fullmatch(r'[A-Za-z0-9_-]{3,100}', os.environ.get('TRANSCRIPT_ASSET_ID_TO_VALIDATE', '')):
+              sys.exit('TRANSCRIPT_ASSET_ID is invalid')
+          if not re.fullmatch(r'[A-Za-z0-9._-]{1,180}\.json', os.environ.get('TRANSCRIPT_FILENAME_TO_VALIDATE', '')):
+              sys.exit('TRANSCRIPT_FILENAME must be a simple JSON filename')
+          PYVALIDATE
+      - name: Register GitHub run with Media Hub
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          : "${HUB_API_TOKEN:?Missing HUB_API_TOKEN secret}"
+          payload=$(python3 -c 'import json,os; print(json.dumps({"result":{"github_run_id":os.environ["GITHUB_RUN_ID"]}},separators=(",",":")))')
+          response=$(curl -fsSL --max-time 20 -X POST \
+            -H "Authorization: Bearer ${HUB_API_TOKEN}" \
+            -H 'Content-Type: application/json' \
+            --data "$payload" \
+            "${HUB_BASE_URL%/}/api/callback/jobs/${JOB_ID}")
+          python3 -c 'import json,sys; d=json.load(sys.stdin); j=d.get("job") or {}; s=j.get("status"); sys.exit("Hub job is not active: "+str(s) if s not in ("running","waiting_callback") else 0)' <<<"$response"
+      - name: Checkout protected bundle and analysis dependencies only
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/hub-render-scripts.tar.gz.enc
+            requirements.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Install FFmpeg and ZIP tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg curl zip ca-certificates
+          ffmpeg -version | head -n 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Decrypt protected Hub scripts
+        env:
+          HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${HUB_SCRIPTS_PASSWORD:?Missing HUB_SCRIPTS_PASSWORD secret}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in .github/hub-render-scripts.tar.gz.enc \
+            -out /tmp/hub-render-scripts.tar.gz \
+            -pass env:HUB_SCRIPTS_PASSWORD
+          mkdir -p /tmp/hub-scripts
+          tar -xzf /tmp/hub-render-scripts.tar.gz -C /tmp/hub-scripts
+          test -f /tmp/hub-scripts/run_hub_analysis.py
+
+      - name: Install local visual-analysis dependencies
+        if: ${{ inputs.include_visual }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir -r requirements.txt
+
+      - name: Install CPU-only forced-alignment dependencies
+        if: ${{ inputs.align_transcript }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchaudio==2.6.0
+          python -c "import torch, torchaudio; print('torch', torch.__version__); print('torchaudio', torchaudio.__version__)"
+
+      - name: Download source and reviewed transcript from the Hub
+        env:
+          HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
+          ASSET_ID: ${{ inputs.asset_id }}
+          ALIGN_TRANSCRIPT: ${{ inputs.align_transcript }}
+          TRANSCRIPT_ASSET_ID: ${{ inputs.transcript_asset_id }}
+          TRANSCRIPT_FILENAME: ${{ inputs.transcript_filename }}
+        run: |
+          set -euo pipefail
+          : "${HUB_API_TOKEN:?Missing HUB_API_TOKEN secret}"
+          mkdir -p work out
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 1800 \
+            -H "Authorization: Bearer ${HUB_API_TOKEN}" \
+            "${HUB_BASE_URL%/}/api/assets/${ASSET_ID}/download?name=input.mp4" \
+            -o work/source.media
+          test -s work/source.media
+          if [[ "$ALIGN_TRANSCRIPT" == "true" ]]; then
+            : "${TRANSCRIPT_ASSET_ID:?Missing reviewed transcript Asset ID}"
+            : "${TRANSCRIPT_FILENAME:?Missing reviewed transcript revision filename}"
+            curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 120 \
+              -H "Authorization: Bearer ${HUB_API_TOKEN}" \
+              --get --data-urlencode "name=${TRANSCRIPT_FILENAME}" \
+              "${HUB_BASE_URL%/}/api/assets/${TRANSCRIPT_ASSET_ID}/download" \
+              -o work/reviewed-transcript.json
+            test -s work/reviewed-transcript.json
+          fi
+
+      - name: Run selected Stage 2 work (no ASR)
+        env:
+          SOURCE_ASSET_ID: ${{ inputs.asset_id }}
+          INCLUDE_VISUAL: ${{ inputs.include_visual }}
+          ALIGN_TRANSCRIPT: ${{ inputs.align_transcript }}
+          DETECT_FACES: ${{ inputs.detect_faces }}
+          DETECT_POSE: ${{ inputs.detect_pose }}
+          ANALYSIS_MODE: ${{ inputs.analysis_mode }}
+          TRANSCRIPT_LANGUAGE: ${{ inputs.transcript_language }}
+        run: |
+          set -euo pipefail
+          transcript_args=()
+          if [[ "$ALIGN_TRANSCRIPT" == "true" ]]; then
+            transcript_args=(--transcript work/reviewed-transcript.json)
+          fi
+          python /tmp/hub-scripts/run_hub_analysis.py \
+            --input work/source.media \
+            --source-asset-id "$SOURCE_ASSET_ID" \
+            "${transcript_args[@]}" \
+            --include-visual "$INCLUDE_VISUAL" \
+            --align-transcript "$ALIGN_TRANSCRIPT" \
+            --detect-faces "$DETECT_FACES" \
+            --detect-pose "$DETECT_POSE" \
+            --analysis-mode "$ANALYSIS_MODE" \
+            --transcript-language "$TRANSCRIPT_LANGUAGE" \
+            --work-dir work/analysis-work \
+            --out-dir out
+          test -s out/analysis-package.zip
+
+      - name: Upload Stage 2 package to its output Asset
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          OUTPUT_ASSET_ID: ${{ inputs.output_asset_id }}
+          HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          hash=$(sha256sum out/analysis-package.zip | awk '{print $1}')
+          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 300 \
+            -X POST \
+            -H "Authorization: Bearer ${HUB_API_TOKEN}" \
+            -H 'Content-Type: application/octet-stream' \
+            -H 'X-Filename: analysis-package.zip' \
+            -H "X-Content-SHA256: ${hash}" \
+            --data-binary @out/analysis-package.zip \
+            "${HUB_BASE_URL%/}/api/callback/jobs/${JOB_ID}/upload?asset_id=${OUTPUT_ASSET_ID}&filename=analysis-package.zip&role=source&primary=1"
+
+      - name: Complete the Hub job
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          SOURCE_ASSET_ID: ${{ inputs.asset_id }}
+          OUTPUT_ASSET_ID: ${{ inputs.output_asset_id }}
+          TRANSCRIPT_ASSET_ID: ${{ inputs.transcript_asset_id }}
+          TRANSCRIPT_REVISION: ${{ inputs.transcript_revision }}
+          INCLUDE_VISUAL: ${{ inputs.include_visual }}
+          ALIGN_TRANSCRIPT: ${{ inputs.align_transcript }}
+          HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          payload=$(python - <<'PY'
+          import json, os, pathlib
+          analysis_path = pathlib.Path('out/analysis/analysis_for_llm.json')
+          analysis = json.loads(analysis_path.read_text(encoding='utf-8')) if analysis_path.is_file() else {}
+          aligned = analysis.get('aligned_transcript') or {}
+          result = {
+              'stage': 'stage_2',
+              'source_asset_id': os.environ['SOURCE_ASSET_ID'],
+              'output_asset_id': os.environ['OUTPUT_ASSET_ID'],
+              'transcript_asset_id': os.environ.get('TRANSCRIPT_ASSET_ID', ''),
+              'transcript_revision': os.environ.get('TRANSCRIPT_REVISION', ''),
+              'include_visual': os.environ.get('INCLUDE_VISUAL') == 'true',
+              'align_transcript': os.environ.get('ALIGN_TRANSCRIPT') == 'true',
+              'scene_count': len(analysis.get('scenes') or []),
+              'alignment_status': aligned.get('alignment_status', 'not_requested'),
+              'word_count': aligned.get('word_count', 0),
+              'github_run_id': os.environ.get('GITHUB_RUN_ID', ''),
+          }
+          print(json.dumps({'status': 'succeeded', 'result': result}, separators=(',', ':')))
+          PY
+          )
+          curl -fsSL --max-time 30 -X POST \
+            -H "Authorization: Bearer ${HUB_API_TOKEN}" \
+            -H 'Content-Type: application/json' \
+            --data "$payload" \
+            "${HUB_BASE_URL%/}/api/callback/jobs/${JOB_ID}/complete"
+
+      - name: Report workflow failure to Hub
+        if: failure()
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          payload=$(python - <<'PY'
+          import json,os
+          print(json.dumps({'status':'failed','error':'Hub Stage 2 workflow failed; inspect the Actions run.','result':{'stage':'stage_2','github_run_id':os.environ.get('GITHUB_RUN_ID','')}},separators=(',',':')))
+          PY
+          )
+          curl -fsSL --max-time 30 -X POST \
+            -H "Authorization: Bearer ${HUB_API_TOKEN}" \
+            -H 'Content-Type: application/json' \
+            --data "$payload" \
+            "${HUB_BASE_URL%/}/api/callback/jobs/${JOB_ID}/complete" || true
