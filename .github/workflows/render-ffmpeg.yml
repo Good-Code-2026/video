@@ -12,16 +12,22 @@ on:
         required: true
         type: string
       source_url:
-        description: "Signed URL to download source media (input)"
-        required: true
+        description: "Signed URL to download primary source media (optional when inputs_json is supplied)"
+        required: false
+        default: ""
+        type: string
+      inputs_json:
+        description: "Optional JSON array of multi-input bindings [{asset_id, alias, source_file, ...}]"
+        required: false
+        default: ""
         type: string
       output_name:
-        description: "Output filename (e.g. output.mp4)"
+        description: "Primary output filename (e.g. output.mp4; multi-output jobs upload all files in out/)"
         required: false
         default: "output.mp4"
         type: string
       ffmpeg_args_json:
-        description: 'JSON array of ffmpeg args. Use {{INPUT}} and {{OUTPUT}} placeholders.'
+        description: 'JSON array of ffmpeg args (single command) or array of arg-arrays (multi-command). Use {{INPUT}}, {{INPUT_N}}, {{ASSET:alias}}, {{OUTPUT}}, {{OUT_DIR}}.'
         required: true
         type: string
       asset_id:
@@ -51,7 +57,7 @@ jobs:
           import ipaddress, os, re, sys
           from urllib.parse import urlsplit
           base = urlsplit(os.environ.get('HUB_URL_TO_VALIDATE', '').strip())
-          source = urlsplit(os.environ.get('SOURCE_URL_TO_VALIDATE', '').strip())
+          source_raw = os.environ.get('SOURCE_URL_TO_VALIDATE', '').strip()
           if base.scheme != 'https' or not base.hostname or base.username or base.password or base.path not in ('', '/') or base.query or base.fragment:
               sys.exit('Configure the HUB_PUBLIC_BASE_URL Actions variable as a trusted HTTPS origin')
           host = (base.hostname or '').lower()
@@ -65,8 +71,10 @@ jobs:
           for name in ('JOB_ID_TO_VALIDATE', 'OUTPUT_ASSET_ID_TO_VALIDATE'):
               if not re.fullmatch(r'[A-Za-z0-9_-]{3,100}', os.environ.get(name, '')):
                   sys.exit(f'{name} is invalid')
-          if source.scheme != 'https' or source.hostname != base.hostname or source.port != base.port or source.username or source.password or not source.path.startswith('/dl/asset/'):
-              sys.exit('SOURCE_URL must be a signed Hub Asset URL on the trusted HTTPS origin')
+          if source_raw:
+              source = urlsplit(source_raw)
+              if source.scheme != 'https' or source.hostname != base.hostname or source.port != base.port or source.username or source.password or not source.path.startswith('/dl/asset/'):
+                  sys.exit('SOURCE_URL must be a signed Hub Asset URL on the trusted HTTPS origin')
           PYVALIDATE
       - name: Register GitHub run with Media Hub
         env:
@@ -98,6 +106,7 @@ jobs:
           JOB_ID: ${{ inputs.job_id }}
           OUTPUT_ASSET_ID: ${{ inputs.output_asset_id }}
           SOURCE_URL: ${{ inputs.source_url }}
+          INPUTS_JSON: ${{ inputs.inputs_json }}
           OUTPUT_NAME: ${{ inputs.output_name }}
           FFMPEG_ARGS_JSON: ${{ inputs.ffmpeg_args_json }}
           HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}

@@ -57,6 +57,32 @@ on:
         type: choice
         options: [fast, balanced, deep]
         default: balanced
+      content_profile:
+        description: Video type profile (affects face defaults & framing heuristics)
+        required: false
+        type: choice
+        options: [talking_head, podcast, interview, tutorial, screen_capture, edited_video, product_demo, mixed, general]
+        default: talking_head
+      max_faces:
+        description: Max faces to track (0 = auto from profile, 1-10 explicit)
+        required: false
+        type: string
+        default: "0"
+      export_landmarks:
+        description: Export 478-point face landmarks in metadata (larger output)
+        required: false
+        type: boolean
+        default: false
+      audio_metrics:
+        description: Measure audio loudness/RMS/silence with FFmpeg (no ASR)
+        required: false
+        type: boolean
+        default: true
+      max_workers:
+        description: Parallel analysis workers on runner CPU (1-5)
+        required: false
+        type: string
+        default: "4"
 
 permissions:
   contents: read
@@ -172,11 +198,21 @@ jobs:
 
       - name: Install CPU-only forced-alignment dependencies
         if: ${{ inputs.align_transcript }}
+        env:
+          TRANSCRIPT_LANGUAGE: ${{ inputs.transcript_language }}
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchaudio==2.6.0
-          python -c "import torch, torchaudio; print('torch', torch.__version__); print('torchaudio', torchaudio.__version__)"
+          lang_base=$(echo "${TRANSCRIPT_LANGUAGE:-}" | tr '[:upper:]' '[:lower:]' | cut -d'-' -f1 | cut -d'_' -f1)
+          if [[ "$lang_base" == "fa" || "$lang_base" == "fas" || "$lang_base" == "per" ]]; then
+            echo "Persian alignment selected -> installing lightweight onnxruntime + numpy (parseh/aligner-fa)"
+            python -m pip install --no-cache-dir numpy onnxruntime
+            python -c "import numpy, onnxruntime; print('numpy', numpy.__version__, 'ort', onnxruntime.__version__)"
+          else
+            python -m pip install --no-cache-dir numpy onnxruntime
+            python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchaudio==2.6.0
+            python -c "import torch, torchaudio, onnxruntime; print('torch', torch.__version__, 'torchaudio', torchaudio.__version__, 'ort', onnxruntime.__version__)"
+          fi
 
       - name: Download source and reviewed transcript from the Hub
         env:
@@ -213,6 +249,11 @@ jobs:
           ALIGN_TRANSCRIPT: ${{ inputs.align_transcript }}
           DETECT_FACES: ${{ inputs.detect_faces }}
           DETECT_POSE: ${{ inputs.detect_pose }}
+          EXPORT_LANDMARKS: ${{ inputs.export_landmarks }}
+          AUDIO_METRICS: ${{ inputs.audio_metrics }}
+          MAX_FACES: ${{ inputs.max_faces }}
+          MAX_WORKERS: ${{ inputs.max_workers }}
+          CONTENT_PROFILE: ${{ inputs.content_profile }}
           ANALYSIS_MODE: ${{ inputs.analysis_mode }}
           TRANSCRIPT_LANGUAGE: ${{ inputs.transcript_language }}
         run: |
@@ -229,6 +270,11 @@ jobs:
             --align-transcript "$ALIGN_TRANSCRIPT" \
             --detect-faces "$DETECT_FACES" \
             --detect-pose "$DETECT_POSE" \
+            --export-landmarks "${EXPORT_LANDMARKS:-false}" \
+            --audio-metrics "${AUDIO_METRICS:-false}" \
+            --max-faces "${MAX_FACES:-0}" \
+            --max-workers "${MAX_WORKERS:-4}" \
+            --profile "${CONTENT_PROFILE:-talking_head}" \
             --analysis-mode "$ANALYSIS_MODE" \
             --transcript-language "$TRANSCRIPT_LANGUAGE" \
             --work-dir work/analysis-work \

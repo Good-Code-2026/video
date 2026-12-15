@@ -19,6 +19,16 @@ on:
         description: Transcript language BCP-47 code (for example en-US, fa-IR, sv-SE)
         required: true
         type: string
+      skip_youtube_captions:
+        description: Skip YouTube caption lookup on runner (already checked locally on VPS or Force AI requested)
+        required: false
+        default: false
+        type: boolean
+      whisper_only:
+        description: Run self-hosted Faster-Whisper directly without Gemini/Groq API calls
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -43,6 +53,8 @@ jobs:
           import ipaddress, os, re, sys
           from urllib.parse import urlsplit
           raw = os.environ.get('HUB_URL_TO_VALIDATE', '').strip()
+          if not raw:
+              sys.exit('HUB_PUBLIC_BASE_URL is empty — add it under Settings -> Secrets and variables -> Actions -> Variables tab (NOT Secrets)')
           url = urlsplit(raw)
           if url.scheme != 'https' or not url.hostname or url.username or url.password or url.path not in ('', '/') or url.query or url.fragment:
               sys.exit('HUB_PUBLIC_BASE_URL Actions variable must be an HTTPS origin without credentials, path, query, or fragment')
@@ -147,6 +159,8 @@ jobs:
           ASSET_ID: ${{ inputs.asset_id }}
           HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
           TRANSCRIPT_LANGUAGE: ${{ inputs.language }}
+          SKIP_YOUTUBE_CAPTIONS: ${{ inputs.skip_youtube_captions }}
+          WHISPER_ONLY: ${{ inputs.whisper_only }}
           HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
@@ -155,11 +169,19 @@ jobs:
           WHISPER_FALLBACK_MODEL: ${{ vars.WHISPER_FALLBACK_MODEL }}
         run: |
           set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${SKIP_YOUTUBE_CAPTIONS:-false}" = "true" ]; then
+            EXTRA_ARGS+=(--skip-youtube-captions)
+          fi
+          if [ "${WHISPER_ONLY:-false}" = "true" ]; then
+            EXTRA_ARGS+=(--whisper-only)
+          fi
           python /tmp/hub-scripts/hub_transcribe.py \
             --audio work/audio.wav \
             --language "$TRANSCRIPT_LANGUAGE" \
             --asset-id "$ASSET_ID" \
             --hub-base-url "$HUB_BASE_URL" \
+            "${EXTRA_ARGS[@]}" \
             --out out/transcript-draft.json
           test -s out/transcript-draft.json
 

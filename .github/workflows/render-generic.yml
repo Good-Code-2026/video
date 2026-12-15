@@ -1,4 +1,4 @@
-name: Render project (preview or final)
+name: Run Hub Pipeline / Render Project
 
 on:
   workflow_dispatch:
@@ -8,35 +8,42 @@ on:
         required: true
         type: string
       project_id:
-        description: Hub project ID
-        required: true
+        description: Hub project ID (optional for FFmpeg/asset-only pipelines)
+        required: false
+        default: ""
         type: string
       output_asset_id:
-        description: Hub output Asset ID
-        required: true
+        description: Hub output Asset ID (optional when upload_mode=asset_proxy)
+        required: false
+        default: ""
         type: string
       input_asset_ids_json:
-        description: JSON array of Hub Asset IDs and names
+        description: JSON array of Hub Asset bindings (asset_id, alias, mount_path, file_selector, use_proxy)
         required: false
         default: "[]"
         type: string
       project_revision:
         description: SHA-256 revision of the uploaded project archive
         required: false
+        default: ""
         type: string
       task:
-        description: Run the project's npm script
-        required: true
-        type: choice
-        options: [preview, render]
-        default: preview
+        description: Task label (render, preview, pipeline, proxy, ffmpeg)
+        required: false
+        default: "render"
+        type: string
+      pipeline_json:
+        description: Optional JSON defining environments, pre_commands, commands, output_dir, upload_mode, parallel_chunks
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   render:
-    name: ${{ inputs.task }} project
+    name: ${{ inputs.task || 'pipeline' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
@@ -54,6 +61,8 @@ jobs:
           import ipaddress, os, re, sys
           from urllib.parse import urlsplit
           raw = os.environ.get('HUB_URL_TO_VALIDATE', '').strip()
+          if not raw:
+              sys.exit('HUB_PUBLIC_BASE_URL is empty — add it under Settings -> Secrets and variables -> Actions -> Variables (NOT Secrets)')
           url = urlsplit(raw)
           if url.scheme != 'https' or not url.hostname or url.username or url.password or url.path not in ('', '/') or url.query or url.fragment:
               sys.exit('HUB_PUBLIC_BASE_URL Actions variable must be an HTTPS origin without credentials, path, query, or fragment')
@@ -65,11 +74,14 @@ jobs:
               is_local_ip = False
           if host == 'localhost' or host.endswith('.localhost') or is_local_ip:
               sys.exit('HUB_PUBLIC_BASE_URL must be the public Hub hostname, not localhost or a loopback IP')
-          for name in ('JOB_ID_TO_VALIDATE', 'PROJECT_ID_TO_VALIDATE', 'OUTPUT_ASSET_ID_TO_VALIDATE'):
-              value = os.environ.get(name, '')
-              if not re.fullmatch(r'[A-Za-z0-9_-]{3,100}', value):
+          if not re.fullmatch(r'[A-Za-z0-9_-]{3,100}', os.environ.get('JOB_ID_TO_VALIDATE', '')):
+              sys.exit('JOB_ID_TO_VALIDATE is invalid')
+          for name in ('PROJECT_ID_TO_VALIDATE', 'OUTPUT_ASSET_ID_TO_VALIDATE'):
+              value = os.environ.get(name, '').strip()
+              if value and not re.fullmatch(r'[A-Za-z0-9_-]{3,100}', value):
                   sys.exit(f'{name} is invalid')
           PYVALIDATE
+
       - name: Register GitHub run with Media Hub
         env:
           JOB_ID: ${{ inputs.job_id }}
@@ -85,6 +97,7 @@ jobs:
             --data "$payload" \
             "${HUB_BASE_URL%/}/api/callback/jobs/${JOB_ID}")
           python3 -c 'import json,sys; d=json.load(sys.stdin); j=d.get("job") or {}; s=j.get("status"); sys.exit("Hub job is not active: "+str(s) if s not in ("running","waiting_callback") else 0)' <<<"$response"
+
       - name: Checkout protected script bundle only
         uses: actions/checkout@v4
         with:
@@ -93,18 +106,54 @@ jobs:
             .github/hub-render-scripts.tar.gz.enc
           sparse-checkout-cone-mode: false
 
-      - name: Setup Node
+      - name: Detect requested runner environments
+        id: envs
+        env:
+          PIPELINE_JSON: ${{ inputs.pipeline_json }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          raw = (os.environ.get('PIPELINE_JSON') or '').strip()
+          envs = ['node', 'ffmpeg']
+          if raw:
+              try:
+                  d = json.loads(raw)
+                  if isinstance(d, dict) and isinstance(d.get('environments'), list) and d['environments']:
+                      envs = [str(x).lower().strip() for x in d['environments']]
+              except Exception:
+                  pass
+          print(f"node={'true' if 'node' in envs else 'false'}")
+          print(f"ffmpeg={'true' if 'ffmpeg' in envs else 'false'}")
+          print(f"python={'true' if 'python' in envs else 'false'}")
+          PY
+
+      - name: Setup Node.js 24
+        if: steps.envs.outputs.node == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '24'
 
-      - name: Install runner media tools
+      - name: Setup Python 3.11
+        if: steps.envs.outputs.python == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install runner media & browser render tools
+        env:
+          NEED_NODE: ${{ steps.envs.outputs.node }}
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg curl unzip zip python3
+          PKGS=(ffmpeg curl unzip zip python3 ca-certificates)
+          if [[ "$NEED_NODE" == "true" ]]; then
+            PKGS+=(libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libxshmfence1)
+          fi
+          sudo apt-get install -y --no-install-recommends "${PKGS[@]}"
+          if [[ "$NEED_NODE" == "true" ]]; then
+            sudo apt-get install -y --no-install-recommends libasound2t64 || sudo apt-get install -y --no-install-recommends libasound2 || true
+          fi
           ffmpeg -version | head -n 1
-          node --version
-          npm --version
 
       - name: Decrypt Hub scripts
         env:
@@ -119,8 +168,9 @@ jobs:
           mkdir -p /tmp/hub-scripts
           tar -xzf /tmp/hub-render-scripts.tar.gz -C /tmp/hub-scripts
           chmod 700 /tmp/hub-scripts/render-generic.sh
+          if [[ -f /tmp/hub-scripts/make-parallel-proxy.sh ]]; then chmod 755 /tmp/hub-scripts/make-parallel-proxy.sh; fi
 
-      - name: Run project preview or render
+      - name: Execute Hub pipeline
         env:
           JOB_ID: ${{ inputs.job_id }}
           PROJECT_ID: ${{ inputs.project_id }}
@@ -129,6 +179,7 @@ jobs:
           INPUT_ASSET_IDS_JSON: ${{ inputs.input_asset_ids_json }}
           PROJECT_REVISION: ${{ inputs.project_revision }}
           TASK: ${{ inputs.task }}
+          PIPELINE_JSON: ${{ inputs.pipeline_json }}
           HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
           GITHUB_RUN_ID: ${{ github.run_id }}
         run: bash /tmp/hub-scripts/render-generic.sh
@@ -143,8 +194,8 @@ jobs:
         run: |
           set -euo pipefail
           payload=$(python3 - <<'PY'
-          import json,os
-          print(json.dumps({"status":"failed","error":"GitHub project job failed; inspect the Actions run.","result":{"github_run_id":os.environ.get("GITHUB_RUN_ID","")}}))
+          import json, os
+          print(json.dumps({"status":"failed","error":"GitHub pipeline job failed; inspect the Actions run.","result":{"github_run_id":os.environ.get("GITHUB_RUN_ID","")}}))
           PY
           )
           curl -fsS --max-time 20 -X POST \
