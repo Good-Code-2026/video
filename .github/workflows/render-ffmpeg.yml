@@ -1,0 +1,95 @@
+name: Render FFmpeg
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Hub job id"
+        required: true
+        type: string
+      source_url:
+        description: "Signed URL to download source media (input)"
+        required: true
+        type: string
+      output_name:
+        description: "Output filename (e.g. output.mp4)"
+        required: false
+        default: "output.mp4"
+        type: string
+      ffmpeg_args_json:
+        description: 'JSON array of ffmpeg args. Use {{INPUT}} and {{OUTPUT}} placeholders.'
+        required: true
+        type: string
+      callback_url:
+        description: "Hub callback URL for this job"
+        required: false
+        type: string
+      callback_token:
+        description: "Hub API token for callback/upload"
+        required: false
+        type: string
+      asset_id:
+        description: "Asset id (optional)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout encrypted scripts bundle
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/hub-render-scripts.tar.gz.enc
+          sparse-checkout-cone-mode: false
+
+      - name: Run encrypted render script
+        id: run_script
+        env:
+          HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
+          JOB_ID: ${{ inputs.job_id }}
+          SOURCE_URL: ${{ inputs.source_url }}
+          OUTPUT_NAME: ${{ inputs.output_name }}
+          FFMPEG_ARGS_JSON: ${{ inputs.ffmpeg_args_json }}
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          CALLBACK_TOKEN: ${{ inputs.callback_token != '' && inputs.callback_token || secrets.HUB_API_TOKEN }}
+          ASSET_ID: ${{ inputs.asset_id }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          : "${HUB_SCRIPTS_PASSWORD:?Missing HUB_SCRIPTS_PASSWORD secret}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in .github/hub-render-scripts.tar.gz.enc \
+            -out /tmp/hub-render-scripts.tar.gz \
+            -pass env:HUB_SCRIPTS_PASSWORD
+          mkdir -p /tmp/hub-scripts
+          tar -xzf /tmp/hub-render-scripts.tar.gz -C /tmp/hub-scripts
+          chmod +x /tmp/hub-scripts/render-ffmpeg.sh
+          bash /tmp/hub-scripts/render-ffmpeg.sh
+
+      - name: Report failure to hub
+        if: failure() && inputs.callback_url != ''
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          CALLBACK_TOKEN: ${{ inputs.callback_token != '' && inputs.callback_token || secrets.HUB_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          curl -sS -X POST \
+            -H "Authorization: Bearer ${CALLBACK_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"status\":\"failed\",\"error\":\"GitHub Actions render failed (see Actions logs)\",\"result\":{\"github_run_id\":\"${GITHUB_RUN_ID}\"}}" \
+            "${CALLBACK_URL}" || true
+
+      - name: Upload artifact (backup)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-render-${{ inputs.job_id }}
+          path: work/out/**
+          if-no-files-found: warn
+          retention-days: 7

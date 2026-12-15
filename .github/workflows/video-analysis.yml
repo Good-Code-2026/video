@@ -87,6 +87,26 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Decrypt protected scripts
+        env:
+          HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${HUB_SCRIPTS_PASSWORD:?Missing HUB_SCRIPTS_PASSWORD secret}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in .github/hub-render-scripts.tar.gz.enc \
+            -out /tmp/hub-scripts.tar.gz \
+            -pass env:HUB_SCRIPTS_PASSWORD
+          mkdir -p /tmp/hub-scripts
+          tar -xzf /tmp/hub-scripts.tar.gz -C /tmp/hub-scripts
+          mkdir -p "$GITHUB_WORKSPACE/scripts"
+          cp /tmp/hub-scripts/align.py "$GITHUB_WORKSPACE/align.py"
+          cp /tmp/hub-scripts/prepare_video.py "$GITHUB_WORKSPACE/scripts/prepare_video.py"
+          cp /tmp/hub-scripts/analyze_segment.py "$GITHUB_WORKSPACE/scripts/analyze_segment.py"
+          cp /tmp/hub-scripts/transcribe.py "$GITHUB_WORKSPACE/scripts/transcribe.py"
+          cp /tmp/hub-scripts/merge_results.py "$GITHUB_WORKSPACE/scripts/merge_results.py"
+          echo "Protected scripts decrypted."
+
       - name: Install FFmpeg
         run: |
           sudo apt-get update
@@ -142,6 +162,26 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Decrypt protected scripts
+        env:
+          HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${HUB_SCRIPTS_PASSWORD:?Missing HUB_SCRIPTS_PASSWORD secret}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in .github/hub-render-scripts.tar.gz.enc \
+            -out /tmp/hub-scripts.tar.gz \
+            -pass env:HUB_SCRIPTS_PASSWORD
+          mkdir -p /tmp/hub-scripts
+          tar -xzf /tmp/hub-scripts.tar.gz -C /tmp/hub-scripts
+          mkdir -p "$GITHUB_WORKSPACE/scripts"
+          cp /tmp/hub-scripts/align.py "$GITHUB_WORKSPACE/align.py"
+          cp /tmp/hub-scripts/prepare_video.py "$GITHUB_WORKSPACE/scripts/prepare_video.py"
+          cp /tmp/hub-scripts/analyze_segment.py "$GITHUB_WORKSPACE/scripts/analyze_segment.py"
+          cp /tmp/hub-scripts/transcribe.py "$GITHUB_WORKSPACE/scripts/transcribe.py"
+          cp /tmp/hub-scripts/merge_results.py "$GITHUB_WORKSPACE/scripts/merge_results.py"
+          echo "Protected scripts decrypted."
+
       - name: Set up Python
         uses: actions/setup-python@v7.1.0
         with:
@@ -193,6 +233,26 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Decrypt protected scripts
+        env:
+          HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${HUB_SCRIPTS_PASSWORD:?Missing HUB_SCRIPTS_PASSWORD secret}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in .github/hub-render-scripts.tar.gz.enc \
+            -out /tmp/hub-scripts.tar.gz \
+            -pass env:HUB_SCRIPTS_PASSWORD
+          mkdir -p /tmp/hub-scripts
+          tar -xzf /tmp/hub-scripts.tar.gz -C /tmp/hub-scripts
+          mkdir -p "$GITHUB_WORKSPACE/scripts"
+          cp /tmp/hub-scripts/align.py "$GITHUB_WORKSPACE/align.py"
+          cp /tmp/hub-scripts/prepare_video.py "$GITHUB_WORKSPACE/scripts/prepare_video.py"
+          cp /tmp/hub-scripts/analyze_segment.py "$GITHUB_WORKSPACE/scripts/analyze_segment.py"
+          cp /tmp/hub-scripts/transcribe.py "$GITHUB_WORKSPACE/scripts/transcribe.py"
+          cp /tmp/hub-scripts/merge_results.py "$GITHUB_WORKSPACE/scripts/merge_results.py"
+          echo "Protected scripts decrypted."
+
       - name: Set up Python
         uses: actions/setup-python@v7.1.0
         with:
@@ -240,6 +300,26 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+
+      - name: Decrypt protected scripts
+        env:
+          HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${HUB_SCRIPTS_PASSWORD:?Missing HUB_SCRIPTS_PASSWORD secret}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in .github/hub-render-scripts.tar.gz.enc \
+            -out /tmp/hub-scripts.tar.gz \
+            -pass env:HUB_SCRIPTS_PASSWORD
+          mkdir -p /tmp/hub-scripts
+          tar -xzf /tmp/hub-scripts.tar.gz -C /tmp/hub-scripts
+          mkdir -p "$GITHUB_WORKSPACE/scripts"
+          cp /tmp/hub-scripts/align.py "$GITHUB_WORKSPACE/align.py"
+          cp /tmp/hub-scripts/prepare_video.py "$GITHUB_WORKSPACE/scripts/prepare_video.py"
+          cp /tmp/hub-scripts/analyze_segment.py "$GITHUB_WORKSPACE/scripts/analyze_segment.py"
+          cp /tmp/hub-scripts/transcribe.py "$GITHUB_WORKSPACE/scripts/transcribe.py"
+          cp /tmp/hub-scripts/merge_results.py "$GITHUB_WORKSPACE/scripts/merge_results.py"
+          echo "Protected scripts decrypted."
 
       - name: Set up Python
         uses: actions/setup-python@v7.1.0

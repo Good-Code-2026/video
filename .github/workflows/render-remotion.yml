@@ -1,0 +1,117 @@
+name: Render Remotion
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Hub job id"
+        required: true
+        type: string
+      project_url:
+        description: "Signed URL to download project zip"
+        required: true
+        type: string
+      source_url:
+        description: "Signed URL to primary source video (optional). Placed at public/input.mp4"
+        required: false
+        type: string
+      inputs_json:
+        description: "JSON array of input assets [{url,name,asset_id,...}]. Preferred for multi-input."
+        required: false
+        type: string
+      composition:
+        description: "Remotion composition id (optional; auto-detect if empty)"
+        required: false
+        type: string
+      props_json:
+        description: "JSON props for Remotion (optional)"
+        required: false
+        default: "{}"
+        type: string
+      output_name:
+        description: "Output filename"
+        required: false
+        default: "output.mp4"
+        type: string
+      remotion_args:
+        description: "Extra remotion render args (optional)"
+        required: false
+        type: string
+      callback_url:
+        description: "Hub callback URL for this job"
+        required: false
+        type: string
+      callback_token:
+        description: "Hub API token for callback/upload"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout encrypted scripts bundle
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/hub-render-scripts.tar.gz.enc
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run encrypted render script
+        id: run_script
+        env:
+          HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
+          JOB_ID: ${{ inputs.job_id }}
+          PROJECT_URL: ${{ inputs.project_url }}
+          SOURCE_URL: ${{ inputs.source_url }}
+          INPUTS_JSON: ${{ inputs.inputs_json }}
+          COMPOSITION: ${{ inputs.composition }}
+          PROPS_JSON: ${{ inputs.props_json }}
+          OUTPUT_NAME: ${{ inputs.output_name }}
+          REMOTION_ARGS: ${{ inputs.remotion_args }}
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          CALLBACK_TOKEN: ${{ inputs.callback_token != '' && inputs.callback_token || secrets.HUB_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          : "${HUB_SCRIPTS_PASSWORD:?Missing HUB_SCRIPTS_PASSWORD secret}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in .github/hub-render-scripts.tar.gz.enc \
+            -out /tmp/hub-render-scripts.tar.gz \
+            -pass env:HUB_SCRIPTS_PASSWORD
+          mkdir -p /tmp/hub-scripts
+          tar -xzf /tmp/hub-render-scripts.tar.gz -C /tmp/hub-scripts
+          chmod +x /tmp/hub-scripts/render-remotion.sh
+          bash /tmp/hub-scripts/render-remotion.sh
+
+      - name: Report failure to hub
+        if: failure() && inputs.callback_url != ''
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          CALLBACK_TOKEN: ${{ inputs.callback_token != '' && inputs.callback_token || secrets.HUB_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          curl -sS -X POST \
+            -H "Authorization: Bearer ${CALLBACK_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"status\":\"failed\",\"error\":\"GitHub Actions render failed (see Actions logs)\",\"result\":{\"github_run_id\":\"${GITHUB_RUN_ID}\"}}" \
+            "${CALLBACK_URL}" || true
+
+      - name: Upload artifact (backup)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotion-render-${{ inputs.job_id }}
+          path: |
+            work/project/out/**
+          if-no-files-found: warn
+          retention-days: 7

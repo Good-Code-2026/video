@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0",
+  "content_profile": "talking_head",
+  "analysis_mode": "balanced",
+  "max_workers": 3,
+  "detect_faces": true,
+  "export_landmarks": false,
+  "audio_metrics": true,
+  "transcribe_speech": false,
+  "transcript_language": "auto",
+  "asr_model": "base"
+}

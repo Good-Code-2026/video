@@ -1,64 +1,264 @@
-# GitHub Actions — Distributed Video Analysis
+# Video Analysis Pipeline (GitHub Actions)
 
-CPU-only analysis pipeline for short 1080p videos (designed around 1–5 minutes). It does **not** call an LLM. It uses deterministic media tools and optional ASR, then publishes an LLM-ready JSON package and separate render metadata.
+CPU-only video analysis pipeline for short-form videos (designed around 1–10 minute clips, hard limit 60 minutes). It produces a **single, AI-ready analysis package** (scenes, keyframes, visual metrics, optional speech transcript, and an aligned word timeline) that can be fed to an LLM/video-editing agent to make editing decisions.
 
-## What runs
+This repository contains two automation flows:
 
-1. `ffprobe`: source metadata, codecs, dimensions, FPS, streams, duration.
-2. `FFmpeg`: creates a 640x360 / 10 FPS proxy; optional mono 16 kHz WAV; optional audio level statistics.
-3. `PySceneDetect`: shot/scene boundaries on the proxy.
-4. `MediaPipe Face Landmarker`: optional face boxes and 478-point facial landmarks at 2/5/8 samples per second.
-5. `OpenCV`: per-sample brightness, shadow/highlight ratios, contrast, saturation, RGB means, and a simple sharpness metric.
-6. Optional `faster-whisper`: CPU speech-to-text with timestamps. This is ASR, not an LLM.
-7. A merge job creates `analysis_for_llm.json`, `render_metadata.json`, `report.md`, and scene keyframes.
+1. **Auto-upload release pipeline (recommended for your upload flow)**
+   - Trigger: publish a GitHub Release whose tag starts with `auto-upload-`
+   - Step 1: `Word-align transcript in release` aligns `video.transcript.json` to the audio and replaces the release ZIP (same filename/URL).
+   - Step 2: it automatically dispatches `Auto video analysis (release)`.
+   - Step 3: analysis runs on the video from the release ZIP and writes results back into the same ZIP under `analysis/`.
+   - Final result: the **same release ZIP URL** now contains the original files + the full analysis package.
 
-## Workflow inputs
+2. **Manual analysis workflow**
+   - Trigger: `workflow_dispatch` (Actions UI)
+   - Input: a public HTTPS video URL (or `VIDEO_URL` secret)
+   - Output: a workflow artifact named `video-analysis-<run_id>`.
 
-- `video_url`: public HTTPS direct-download URL. If blank, the workflow uses repository secret `VIDEO_URL`.
-- `content_profile`: `talking_head`, `general`, `tutorial`, or `product_demo`.
-- `analysis_mode`: `fast` (2 samples/s), `balanced` (5/s), or `deep` (8/s).
-- `max_workers`: 2–5. The actual count is automatically scaled by duration, up to the selected maximum.
-- `detect_faces`: enable MediaPipe face analysis.
-- `export_landmarks`: include raw landmarks in render metadata. Keep false unless a downstream processing step needs them.
-- `audio_metrics`: run basic FFmpeg volume measurements.
-- `transcribe_speech`: optional Faster-Whisper CPU transcription.
-- `transcript_language`: `auto`, `fa`, `en`, etc.
-- `asr_model`: `tiny`, `base`, or `small`.
+No LLM API calls are made. The pipeline uses deterministic media tools (FFmpeg/ffprobe, OpenCV, PySceneDetect, MediaPipe) and optional local ASR (faster-whisper).
+
+---
+
+## Auto-upload release flow (end-to-end)
+
+### 1) Create a release
+Create a GitHub Release with a tag like:
+
+```text
+auto-upload-20261214_065140
+```
+
+Attach a ZIP asset (the workflow picks the first `.zip` asset). The ZIP should contain at least:
+
+```text
+video.mp4                  (or .mov/.mkv/.webm/.m4v)
+video.transcript.json      (transcript to align; see formats below)
+metadata.json              (optional but recommended; controls analysis)
+```
+
+The files can be at the ZIP root or inside a single folder; the workflows search recursively.
+
+### 2) What happens automatically
+
+`autoupload-sync-sound.yml` (release trigger):
+- downloads the ZIP asset
+- extracts 16 kHz mono WAV audio with FFmpeg
+- runs `align.py` to produce **word-level timestamps**
+- writes the aligned transcript back into `video.transcript.json`
+- replaces the release asset (same name => same download URL)
+- dispatches the analysis workflow
+
+`autoupload-video-analysis.yml` (workflow_dispatch):
+- downloads the same release ZIP
+- reads `metadata.json` (or uses defaults)
+- creates a 640x360/10 FPS analysis proxy
+- detects scenes and extracts one keyframe per scene
+- runs sampled visual analysis (and optional face landmarks)
+- optionally runs ASR (off by default in auto mode)
+- merges everything into an AI-friendly package
+- adds `analysis/` into the ZIP and replaces the release asset (same URL)
+
+### 3) Final ZIP contents (what you send to the AI editor)
+
+After both workflows finish, the release ZIP contains:
+
+```text
+video.mp4
+video.transcript.json          # aligned word-level transcript (JSON)
+metadata.json                  # your original metadata (if provided)
+analysis/
+  analysis_for_llm.json        # MAIN entry point for AI editing decisions
+  render_metadata.json         # detailed sampled frame metrics (for render pipeline)
+  report.md                    # human-readable summary
+  manifest.json                # package manifest
+  scenes.json                  # scene boundaries
+  meta.json                    # source + analysis metadata
+  keyframes/
+    scene-0000.jpg             # one representative frame per scene
+    scene-0001.jpg
+    ...
+```
+
+**For an AI video editor:** give it `analysis/analysis_for_llm.json` plus the `analysis/keyframes/*.jpg` images and the original video. The JSON contains scene timing, keyframe paths, visual signals, audio metrics, and the aligned word timeline.
+
+---
+
+## `metadata.json` format (release ZIP)
+
+Put `metadata.json` in the release ZIP to control automated analysis. All fields are optional; defaults are shown.
+
+```json
+{
+  "schema_version": "1.0",
+  "content_profile": "talking_head",
+  "analysis_mode": "balanced",
+  "max_workers": 3,
+  "detect_faces": true,
+  "export_landmarks": false,
+  "audio_metrics": true,
+  "transcribe_speech": false,
+  "transcript_language": "auto",
+  "asr_model": "base"
+}
+```
+
+Minimal example:
+
+```json
+{ "type": "talking_head" }
+```
+
+Supported fields:
+
+| Field | Values | Default | Notes |
+|---|---|---:|---|
+| `content_profile` (or `type`/`profile`) | `talking_head`, `general`, `tutorial`, `product_demo` | `talking_head` | Affects face-detection defaults/heuristics. |
+| `analysis_mode` (or `mode`) | `fast` (2 fps), `balanced` (5 fps), `deep` (8 fps) | `balanced` | Sampling density. |
+| `max_workers` | 2-5 | 3 | Parallel analysis workers (auto-scaled by duration). |
+| `detect_faces` | boolean | `true` | MediaPipe face boxes/landmarks. |
+| `export_landmarks` | boolean | `false` | Include raw 478-point landmarks in render metadata (large). |
+| `audio_metrics` | boolean | `true` | FFmpeg volume stats (not speech recognition). |
+| `transcribe_speech` (or `asr`) | boolean | `false` | Run faster-whisper ASR. Usually keep `false` when you already provide a transcript. |
+| `transcript_language` (or `language`) | `auto`, `fa`, `en`, ... | `auto` | Whisper language hint. |
+| `asr_model` | `tiny`, `base`, `small` | `base` | Faster-whisper model size. |
+
+---
+
+## Transcript formats
+
+### Input (`video.transcript.json` in the release ZIP)
+
+`align.py` accepts any of these shapes:
+
+- **Faster-whisper style (recommended):**
+  ```json
+  {
+    "segments": [
+      {"start": 0.0, "end": 2.5, "text": "Hello world", "words": [{"start":0.0,"end":0.5,"word":"Hello"}]}
+    ],
+    "language": "en"
+  }
+  ```
+- **Plain segment list:**
+  ```json
+  [
+    {"start": 0.0, "end": 2.5, "text": "Hello world"}
+  ]
+  ```
+
+### Output (aligned `video.transcript.json`)
+
+`align.py` writes a word-level JSON:
+
+```json
+{
+  "schema_version": "1.1",
+  "type": "word_alignment",
+  "engine": "wav2vec2-ctc-forced-alignment",
+  "audio_duration_seconds": 123.45,
+  "word_count": 456,
+  "words": [
+    {"start": 0.12, "end": 0.34, "text": "Hello"},
+    {"start": 0.35, "end": 0.70, "text": "world"}
+  ],
+  "note": "..."
+}
+```
+
+**Alignment engine behavior:**
+- **Latin/English transcripts:** uses Wav2Vec2 CTC forced alignment (`WAV2VEC2_ASR_BASE_960H`) for precise word timing.
+- **Non-Latin transcripts (e.g. Persian/Arabic):** preserves existing Whisper word timestamps when available; otherwise falls back to proportional timing within segments. (The English CTC model is not used for non-Latin scripts.)
+- **Already-aligned input:** detected and normalized (idempotent).
+
+---
+
+## Manual workflow (`Video Analysis (CPU / Distributed)`)
+
+Use this when you want to analyze a video from a URL instead of a release ZIP.
+
+Inputs:
+- `video_url`: public HTTPS direct-download URL (or leave empty and set repo secret `VIDEO_URL`)
+- `content_profile`: `talking_head`, `general`, `tutorial`, `product_demo`
+- `analysis_mode`: `fast` / `balanced` / `deep`
+- `max_workers`: 2–5
+- `detect_faces`, `export_landmarks`, `audio_metrics`, `transcribe_speech`, `transcript_language`, `asr_model`
+
+Output artifact: `video-analysis-<run_id>` containing `final/analysis_for_llm.json`, `final/render_metadata.json`, `final/report.md`, keyframes, and metadata.
+
+---
+
+## What the analysis measures
+
+- **Source metadata** (`ffprobe`): duration, resolution, fps, codecs, audio presence.
+- **Scene detection** (`PySceneDetect`): content-aware cut/scene boundaries.
+- **Keyframes** (FFmpeg/OpenCV): one representative JPEG per scene.
+- **Visual metrics** (OpenCV, sampled): luma/brightness, dark/bright pixel ratios, contrast, saturation, sharpness (Laplacian variance), RGB means.
+- **Face analysis** (MediaPipe Face Landmarker, optional): face bounding boxes and optional 478-point landmarks at sampled frames.
+- **Audio metrics** (FFmpeg volumedetect, optional): mean/max volume (dB). Not speech recognition.
+- **ASR** (faster-whisper, optional): speech-to-text segments/words (CPU). Not an LLM.
+
+### Important limitations (by design)
+
+- Analysis is **sampled** (2/5/8 fps), not every frame. It is for editorial decisions, not frame-accurate retouching.
+- Face indices are local detections, not persistent identity tracking.
+- Do **not** infer identity, emotion, skin tone, or subjective attractiveness from metrics.
+- For frame-accurate masks/retouching, run dense tracking in the render stage.
+
+---
+
+## Repository layout
+
+```text
+.github/workflows/
+  autoupload-sync-sound.yml      # Release trigger: align transcript + dispatch analysis
+  autoupload-video-analysis.yml  # Auto analysis for release ZIPs (release asset in/out)
+  video-analysis.yml             # Manual URL-based analysis
+scripts/
+  prepare_video.py               # Download/copy video, proxy, scenes, keyframes, metadata
+  analyze_segment.py             # Per-segment visual/face analysis (matrix worker)
+  merge_results.py               # Merge into analysis_for_llm.json + render_metadata.json
+  transcribe.py                  # Optional faster-whisper ASR
+align.py                         # Forced word alignment (Wav2Vec2 CTC) + safe fallbacks
+requirements.txt                 # Analysis deps (pinned)
+requirements-asr.txt             # Optional ASR dep (pinned)
+metadata.example.json            # Example metadata.json for auto-upload releases
+```
+
+---
 
 ## Setup
 
-1. Copy `.github/workflows/video-analysis.yml`, `scripts/`, `requirements.txt`, and `requirements-asr.txt` into the repository root.
-2. Make sure the workflow file is on the default branch; GitHub only exposes `workflow_dispatch` for the default branch.
-3. In **Actions → Video Analysis (CPU / Distributed) → Run workflow**, provide the video URL and settings.
-4. For a private source URL, do not paste a signed URL into the workflow input. Store it as repository secret `VIDEO_URL` instead. For production, prefer an R2/S3 object key plus private credentials rather than distributing a long-lived signed URL.
-5. Optionally add repository variable `VIDEO_ALLOWED_HOSTS`, a comma-separated host allowlist such as `cdn.example.com,files.example.net`. Without it, the downloader still requires HTTPS and resolves the host to public IP addresses only.
-6. Optionally set repository variable `MAX_INPUT_BYTES` to a custom byte limit. Default is 3 GiB.
+1. Push this repository to GitHub (workflows must be on the default branch).
+2. In repo settings, ensure Actions are enabled.
+3. For the auto flow: publish a release with tag `auto-upload-*` and a ZIP asset containing `video.mp4` + `video.transcript.json` (+ optional `metadata.json`).
+4. For the manual flow: run **Actions → Video Analysis (CPU / Distributed)** and provide a video URL.
 
-## Outputs
+### Optional security/ops settings
 
-Download the workflow artifact named `video-analysis-<run_id>`:
+- `VIDEO_ALLOWED_HOSTS` (repo variable): comma-separated host allowlist for manual URL downloads.
+- `MAX_INPUT_BYTES` (repo variable): max input size (default 3 GiB).
+- `VIDEO_URL` (repo secret): private source URL for manual workflow (avoid putting signed URLs in workflow inputs).
 
-- `final/analysis_for_llm.json`: compact scene-level summary for a text/vision LLM.
-- `final/render_metadata.json`: sampled per-frame measurements, face boxes, optional landmarks, scenes and optional transcript. Intended for subsequent render-processing code, not directly for an LLM prompt.
-- `final/report.md`: human-readable report.
-- `work/keyframes/*.jpg`: one midpoint image per detected scene.
-- `work/meta.json`, `work/scenes.json`: source metadata and exact scene list.
+### Action versions
 
-**Important:** JSON numeric metrics do not tell an LLM what is depicted in a shot. For semantic visual understanding, send the scene keyframe JPGs together with `analysis_for_llm.json` to a vision-capable model. For understanding spoken content, enable transcription or supply a transcript.
+Workflow `uses:` references are pinned to specific versions for readability. For stricter supply-chain hardening, pin them to full commit SHAs.
 
-## Analysis is not dense retouch tracking
+---
 
-The default analysis samples at 2, 5, or 8 FPS. It is suitable for editorial planning and scene-level understanding. It is **not** a per-output-frame track for frame-accurate face retouching. The render stage should run dense face tracking/mask propagation (or regenerate masks per render frame) where required. `export_landmarks=true` only exports sampled anchors.
+## Local smoke test (scripts)
 
-## Security and operations
+```bash
+python -m pip install -r requirements.txt
+python scripts/prepare_video.py --input /path/to/video.mp4 --metadata metadata.example.json --work-dir work
+python scripts/analyze_segment.py --input work/analysis_proxy.mp4 --meta work/meta.json --model work/face_landmarker.task --segment 0 --start-frame 0 --end-frame 100 --detect-faces true --export-landmarks false --profile talking_head --out out
+python scripts/merge_results.py --input work --segments out --out final
+```
 
-- The downloader rejects non-HTTPS URLs, embedded credentials, non-public DNS results and too many redirects. Set `VIDEO_ALLOWED_HOSTS` for a stricter allowlist.
-- Never print `VIDEO_URL` in scripts or logs. Workflow inputs may be visible to repository collaborators; use the `VIDEO_URL` secret for private URLs.
-- The workflow uses least-privilege `contents: read` and does not need an LLM API key.
-- Action references use release tags for readability. For hardened production, pin each `uses:` reference to a verified full-length commit SHA and update them through a controlled dependency process, as GitHub recommends.
-- The included actions are current tags at authoring time: checkout v7.0.1, setup-python v7.1.0, upload-artifact v7.0.2, download-artifact v8.0.2. Node 24-based actions require a sufficiently recent runner; GitHub-hosted Ubuntu runners satisfy the hosted runtime requirement.
-- The `analysis_proxy.mp4` is uploaded as a short-lived artifact and downloaded by each matrix worker. For larger sources or higher concurrency, move proxy/segments and result files to object storage to reduce repeated artifact downloads.
+For alignment:
 
-## Versioning note
-
-Python dependencies are pinned for reproducibility. Review and update them deliberately after testing in your own repository. The MediaPipe model is downloaded from Google's public model storage during preparation.
+```bash
+python -m pip install numpy torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+ffmpeg -y -i video.mp4 -vn -ac 1 -ar 16000 -c:a pcm_s16le audio.wav
+python align.py --audio audio.wav --transcript video.transcript.json --output video.transcript.json
+```
