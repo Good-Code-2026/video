@@ -167,6 +167,7 @@ jobs:
             -pass env:HUB_SCRIPTS_PASSWORD
           mkdir -p /tmp/hub-scripts
           tar -xzf /tmp/hub-render-scripts.tar.gz -C /tmp/hub-scripts
+          chmod 711 /tmp/hub-scripts
           chmod 700 /tmp/hub-scripts/render-generic.sh
           if [[ -f /tmp/hub-scripts/make-parallel-proxy.sh ]]; then chmod 755 /tmp/hub-scripts/make-parallel-proxy.sh; fi
 
