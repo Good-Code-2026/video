@@ -1,0 +1,354 @@
+name: Parallel Multi-Runner Remotion Render
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Hub job ID
+        required: true
+        type: string
+      project_id:
+        description: Hub Remotion project ID
+        required: true
+        type: string
+      output_asset_id:
+        description: Hub output Asset ID
+        required: true
+        type: string
+      input_asset_ids_json:
+        description: JSON array of Hub Asset bindings (asset_id, alias, mount_path, file_selector, use_proxy)
+        required: false
+        default: "[]"
+        type: string
+      project_revision:
+        description: SHA-256 revision of uploaded project.zip
+        required: false
+        default: ""
+        type: string
+      parallel_config_json:
+        description: JSON config (parallel_runners, composition, entry_point, props, codec, crf, pixel_format, audio_bitrate, frame_range, output_name, pre_commands)
+        required: false
+        default: "{}"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan & Bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      shards_json: ${{ steps.plan.outputs.shards_json }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      total_frames: ${{ steps.plan.outputs.total_frames }}
+      fps: ${{ steps.plan.outputs.fps }}
+      composition: ${{ steps.plan.outputs.composition }}
+      stitch_strategy: ${{ steps.plan.outputs.stitch_strategy }}
+      inputs_mode: ${{ steps.plan.outputs.inputs_mode }}
+    env:
+      HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+    steps:
+      - name: Validate trusted Hub URL and IDs
+        env:
+          HUB_URL_TO_VALIDATE: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          JOB_ID_TO_VALIDATE: ${{ inputs.job_id }}
+          PROJECT_ID_TO_VALIDATE: ${{ inputs.project_id }}
+          OUTPUT_ASSET_ID_TO_VALIDATE: ${{ inputs.output_asset_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYVALIDATE'
+          import ipaddress, os, re, sys
+          from urllib.parse import urlsplit
+          raw = os.environ.get('HUB_URL_TO_VALIDATE', '').strip()
+          if not raw:
+              sys.exit('HUB_PUBLIC_BASE_URL is empty — add it under Settings -> Secrets and variables -> Actions -> Variables')
+          url = urlsplit(raw)
+          if url.scheme != 'https' or not url.hostname or url.username or url.password or url.path not in ('', '/') or url.query or url.fragment:
+              sys.exit('HUB_PUBLIC_BASE_URL must be an HTTPS origin without credentials, path, query, or fragment')
+          host = (url.hostname or '').lower()
+          try:
+              address = ipaddress.ip_address(host)
+              is_local_ip = address.is_loopback or address.is_unspecified or bool(address.ipv4_mapped and address.ipv4_mapped.is_loopback)
+          except ValueError:
+              is_local_ip = False
+          if host == 'localhost' or host.endswith('.localhost') or is_local_ip:
+              sys.exit('HUB_PUBLIC_BASE_URL must be the public Hub hostname, not localhost')
+          for name in ('JOB_ID_TO_VALIDATE', 'PROJECT_ID_TO_VALIDATE', 'OUTPUT_ASSET_ID_TO_VALIDATE'):
+              if not re.fullmatch(r'[A-Za-z0-9_-]{3,100}', os.environ.get(name, '').strip()):
+                  sys.exit(f'{name} is invalid')
+          PYVALIDATE
+
+      - name: Register GitHub run with Media Hub
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          : "${HUB_API_TOKEN:?Missing HUB_API_TOKEN secret}"
+          payload=$(python3 -c 'import json,os; print(json.dumps({"result":{"github_run_id":os.environ["GITHUB_RUN_ID"]}},separators=(",",":")))')
+          response=$(curl -fsSL --max-time 20 -X POST \
+            -H "Authorization: Bearer ${HUB_API_TOKEN}" \
+            -H 'Content-Type: application/json' \
+            --data "$payload" \
+            "${HUB_BASE_URL%/}/api/callback/jobs/${JOB_ID}")
+          python3 -c 'import json,sys; d=json.load(sys.stdin); j=d.get("job") or {}; s=j.get("status"); sys.exit("Hub job is not active: "+str(s) if s not in ("running","waiting_callback") else 0)' <<<"$response"
+
+      - name: Checkout protected script bundle only
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/hub-render-scripts.tar.gz.enc
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install FFmpeg and headless browser libs
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ffmpeg curl unzip zip python3 ca-certificates \
+            libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 \
+            libxcomposite1 libxdamage1 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 \
+            libxshmfence1 fontconfig fonts-dejavu-core fonts-liberation
+          sudo apt-get install -y --no-install-recommends libasound2t64 || sudo apt-get install -y --no-install-recommends libasound2 || true
+
+      - name: Decrypt Hub scripts
+        env:
+          HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${HUB_SCRIPTS_PASSWORD:?Missing HUB_SCRIPTS_PASSWORD secret}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in .github/hub-render-scripts.tar.gz.enc \
+            -out /tmp/hub-render-scripts.tar.gz \
+            -pass env:HUB_SCRIPTS_PASSWORD
+          mkdir -p /tmp/hub-scripts
+          tar -xzf /tmp/hub-render-scripts.tar.gz -C /tmp/hub-scripts
+          chmod 711 /tmp/hub-scripts
+          chmod 700 /tmp/hub-scripts/render-remotion-parallel.sh
+          chmod 644 /tmp/hub-scripts/remotion-parallel-helper.mjs
+
+      - name: Plan parallel frame shards and bundle project once
+        id: plan
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          PROJECT_ID: ${{ inputs.project_id }}
+          OUTPUT_ASSET_ID: ${{ inputs.output_asset_id }}
+          HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          INPUT_ASSET_IDS_JSON: ${{ inputs.input_asset_ids_json }}
+          PARALLEL_CONFIG_JSON: ${{ inputs.parallel_config_json }}
+          HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: bash /tmp/hub-scripts/render-remotion-parallel.sh plan
+
+      - name: Cache node_modules & Chromium for parallel shards
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: /tmp/hub-remotion-cache
+          key: remotion-deps-${{ inputs.job_id }}-${{ github.run_id }}
+
+      - name: Upload shared workspace & bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotion-ws-${{ inputs.job_id }}
+          path: /tmp/hub-ws-artifact
+          retention-days: 1
+          compression-level: 0
+
+  render-shard:
+    name: Shard ${{ matrix.shard.index + 1 }}/${{ needs.plan.outputs.shard_count }} (frames ${{ matrix.shard.start }}-${{ matrix.shard.end }})
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards_json) }}
+    env:
+      HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+    steps:
+      - name: Checkout protected script bundle only
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/hub-render-scripts.tar.gz.enc
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install FFmpeg and headless browser libs
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ffmpeg curl python3 ca-certificates \
+            libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 \
+            libxcomposite1 libxdamage1 libxrandr2 libgbm1 libpango-1.0-0 libcairo2 \
+            libxshmfence1 fontconfig fonts-dejavu-core fonts-liberation
+          sudo apt-get install -y --no-install-recommends libasound2t64 || sudo apt-get install -y --no-install-recommends libasound2 || true
+
+      - name: Download shared workspace & bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: remotion-ws-${{ inputs.job_id }}
+          path: /tmp/hub-ws-artifact
+
+      - name: Restore cached node_modules & Chromium
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: /tmp/hub-remotion-cache
+          key: remotion-deps-${{ inputs.job_id }}-${{ github.run_id }}
+
+      - name: Decrypt Hub scripts
+        env:
+          HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${HUB_SCRIPTS_PASSWORD:?Missing HUB_SCRIPTS_PASSWORD secret}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in .github/hub-render-scripts.tar.gz.enc \
+            -out /tmp/hub-render-scripts.tar.gz \
+            -pass env:HUB_SCRIPTS_PASSWORD
+          mkdir -p /tmp/hub-scripts
+          tar -xzf /tmp/hub-render-scripts.tar.gz -C /tmp/hub-scripts
+          chmod 711 /tmp/hub-scripts
+          chmod 700 /tmp/hub-scripts/render-remotion-parallel.sh
+          chmod 644 /tmp/hub-scripts/remotion-parallel-helper.mjs
+
+      - name: Render assigned frame shard
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          PROJECT_ID: ${{ inputs.project_id }}
+          OUTPUT_ASSET_ID: ${{ inputs.output_asset_id }}
+          HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          INPUT_ASSET_IDS_JSON: ${{ inputs.input_asset_ids_json }}
+          SHARD_INDEX: ${{ matrix.shard.index }}
+          HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: bash /tmp/hub-scripts/render-remotion-parallel.sh render-shard
+
+      - name: Upload verified shard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: remotion-shard-${{ inputs.job_id }}-${{ matrix.shard.index }}
+          path: /tmp/hub-shard-out
+          retention-days: 1
+          compression-level: 0
+
+  merge:
+    name: Lossless Merge & Upload (${{ needs.plan.outputs.shard_count }} shards)
+    needs: [plan, render-shard]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+    steps:
+      - name: Checkout protected script bundle only
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/hub-render-scripts.tar.gz.enc
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install FFmpeg
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg curl python3 ca-certificates
+
+      - name: Download shared workspace metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: remotion-ws-${{ inputs.job_id }}
+          path: /tmp/hub-ws-artifact
+
+      - name: Download all parallel shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: remotion-shard-${{ inputs.job_id }}-*
+          path: /tmp/hub-all-shards
+          merge-multiple: true
+
+      - name: Restore cached node_modules (for Remotion combineChunks)
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: /tmp/hub-remotion-cache
+          key: remotion-deps-${{ inputs.job_id }}-${{ github.run_id }}
+
+      - name: Decrypt Hub scripts
+        env:
+          HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${HUB_SCRIPTS_PASSWORD:?Missing HUB_SCRIPTS_PASSWORD secret}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -salt -md sha256 \
+            -in .github/hub-render-scripts.tar.gz.enc \
+            -out /tmp/hub-render-scripts.tar.gz \
+            -pass env:HUB_SCRIPTS_PASSWORD
+          mkdir -p /tmp/hub-scripts
+          tar -xzf /tmp/hub-render-scripts.tar.gz -C /tmp/hub-scripts
+          chmod 711 /tmp/hub-scripts
+          chmod 700 /tmp/hub-scripts/render-remotion-parallel.sh
+          chmod 644 /tmp/hub-scripts/remotion-parallel-helper.mjs
+
+      - name: Verify shards, stitch losslessly & upload to Media Hub
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          PROJECT_ID: ${{ inputs.project_id }}
+          OUTPUT_ASSET_ID: ${{ inputs.output_asset_id }}
+          HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+          HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: bash /tmp/hub-scripts/render-remotion-parallel.sh merge
+
+  notify-failure:
+    name: Report failure to Media Hub
+    needs: [plan, render-shard, merge]
+    if: always() && (needs.plan.result == 'failure' || needs.render-shard.result == 'failure' || needs.merge.result == 'failure' || needs.plan.result == 'cancelled' || needs.render-shard.result == 'cancelled' || needs.merge.result == 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+      JOB_ID: ${{ inputs.job_id }}
+      HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
+      GITHUB_RUN_ID: ${{ github.run_id }}
+      PLAN_RES: ${{ needs.plan.result }}
+      SHARD_RES: ${{ needs.render-shard.result }}
+      MERGE_RES: ${{ needs.merge.result }}
+    steps:
+      - name: Notify Media Hub of parallel render failure
+        run: |
+          set -euo pipefail
+          payload=$(python3 - <<'PY'
+          import json, os
+          msg = f"Parallel Remotion render failed (plan={os.environ.get('PLAN_RES')}, shards={os.environ.get('SHARD_RES')}, merge={os.environ.get('MERGE_RES')}); inspect GitHub Actions run."
+          print(json.dumps({"status": "failed", "error": msg, "result": {"github_run_id": os.environ.get("GITHUB_RUN_ID", "")}}))
+          PY
+          )
+          curl -fsS --max-time 20 -X POST \
+            -H "Authorization: Bearer ${HUB_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data "$payload" \
+            "${HUB_BASE_URL%/}/api/callback/jobs/${JOB_ID}/complete" || true

@@ -1,13 +1,14 @@
 {
-  "version": "hub-runner-v2-deb0079a1420",
-  "bundle_sha": "deb0079a1420",
-  "scripts_sha": "9aaf32cfa9fa9bb7",
-  "workflows_sha": "3347acc1e86ad276",
-  "scripts_count": 11,
-  "workflows_count": 6,
+  "version": "hub-runner-v2-2ba80c2fa659",
+  "bundle_sha": "2ba80c2fa659",
+  "scripts_sha": "394524e8e40f6cfd",
+  "workflows_sha": "cac3500caeecb1d9",
+  "scripts_count": 13,
+  "workflows_count": 7,
   "workflow_files": [
     "render-generic.yml",
     "render-remotion.yml",
+    "render-remotion-parallel.yml",
     "render-ffmpeg.yml",
     "hub-transcript-draft.yml",
     "hub-analysis-stage.yml",
@@ -16,6 +17,8 @@
   "script_files": [
     "render-ffmpeg.sh",
     "render-remotion.sh",
+    "render-remotion-parallel.sh",
+    "remotion-parallel-helper.mjs",
     "render-generic.sh",
     "make-parallel-proxy.sh",
     "align.py",
@@ -28,5 +31,5 @@
   ],
   "synced_repo": "Good-Code-2026/video",
   "synced_branch": "master",
-  "synced_at": "2026-12-16T13:14:44.621Z"
+  "synced_at": "2026-12-16T16:31:44.160Z"
 }
