@@ -1,0 +1,32 @@
+{
+  "version": "hub-runner-v2-9a7eef292245",
+  "bundle_sha": "9a7eef292245",
+  "scripts_sha": "5cb689f23fce3361",
+  "workflows_sha": "c2fa37ad9f44154b",
+  "scripts_count": 11,
+  "workflows_count": 6,
+  "workflow_files": [
+    "render-generic.yml",
+    "render-remotion.yml",
+    "render-ffmpeg.yml",
+    "hub-transcript-draft.yml",
+    "hub-analysis-stage.yml",
+    "hub-ping-test.yml"
+  ],
+  "script_files": [
+    "render-ffmpeg.sh",
+    "render-remotion.sh",
+    "render-generic.sh",
+    "make-parallel-proxy.sh",
+    "align.py",
+    "prepare_video.py",
+    "analyze_segment.py",
+    "transcribe.py",
+    "hub_transcribe.py",
+    "run_hub_analysis.py",
+    "merge_results.py"
+  ],
+  "synced_repo": "Good-Code-2026/video",
+  "synced_branch": "master",
+  "synced_at": "2026-12-16T11:55:55.977Z"
+}
