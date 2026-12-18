@@ -55,7 +55,7 @@ on:
         description: Visual sampling density (fast 2 fps, balanced 5 fps, deep 8 fps)
         required: true
         type: choice
-        options: [fast, balanced, deep]
+        options: [fast, balanced, deep, experimental_edit, experimental_edit_deep]
         default: balanced
       content_profile:
         description: Video type profile (affects face defaults & framing heuristics)
