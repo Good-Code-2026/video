@@ -1,10 +1,32 @@
 {
-  "version": "hub-runner-v2-0df401567d23",
-  "bundle_sha": "0df401567d23",
-  "scripts_sha": "6bf885bb08b3fc7e",
-  "workflows_sha": "61221e209c448c46",
-  "scripts_count": 13,
+  "version": "hub-runner-v2-6e2b9b20b8d1",
+  "bundle_sha": "6e2b9b20b8d1",
+  "scripts_sha": "d6fc429edadc2587",
+  "workflows_sha": "9205f6e44ce251f1",
+  "root_files_sha": "71bd621ee19a06ac",
+  "scripts_count": 15,
   "workflows_count": 7,
+  "root_files_count": 3,
+  "root_files": [
+    {
+      "name": "requirements.txt",
+      "path": "requirements.txt",
+      "size": 1043,
+      "sha256": "2e74998c7e04bc92"
+    },
+    {
+      "name": "requirements-audio.txt",
+      "path": "requirements-audio.txt",
+      "size": 236,
+      "sha256": "47532316efbed12c"
+    },
+    {
+      "name": "requirements-asr.txt",
+      "path": "requirements-asr.txt",
+      "size": 698,
+      "sha256": "a83754d51a92af60"
+    }
+  ],
   "workflow_files": [
     "render-generic.yml",
     "render-remotion.yml",
@@ -27,9 +49,11 @@
     "transcribe.py",
     "hub_transcribe.py",
     "run_hub_analysis.py",
-    "merge_results.py"
+    "merge_results.py",
+    "analysis_core.py",
+    "diarization.py"
   ],
   "synced_repo": "Good-Code-2026/video",
   "synced_branch": "master",
-  "synced_at": "2026-12-21T06:50:07.459Z"
+  "synced_at": "2026-12-22T19:43:41.654Z"
 }

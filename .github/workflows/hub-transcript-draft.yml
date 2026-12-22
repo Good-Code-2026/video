@@ -37,7 +37,8 @@ jobs:
   transcript-draft:
     name: Generate a reviewable transcript draft only
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    # Match the Hub's 12-hour default long-job timeout.
+    timeout-minutes: 720
     env:
       HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
     steps:
@@ -167,6 +168,7 @@ jobs:
           GEMINI_ASR_MODELS: ${{ vars.GEMINI_ASR_MODELS }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           WHISPER_FALLBACK_MODEL: ${{ vars.WHISPER_FALLBACK_MODEL }}
+          WHISPER_SUBPROCESS_TIMEOUT_SECONDS: ${{ vars.WHISPER_SUBPROCESS_TIMEOUT_SECONDS || '43200' }}
         run: |
           set -euo pipefail
           EXTRA_ARGS=()

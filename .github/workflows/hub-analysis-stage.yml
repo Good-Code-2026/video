@@ -37,10 +37,47 @@ on:
         type: boolean
         default: false
       align_transcript:
-        description: Align the saved, user-edited transcript (does not run ASR)
+        description: Align the saved, user-edited transcript (does not run ASR unless enable_asr is also selected)
         required: true
         type: boolean
         default: false
+      enable_asr:
+        description: Run local Faster-Whisper ASR; an existing ASR transcript asset takes precedence
+        required: false
+        type: boolean
+        default: false
+      asr_model:
+        description: Local Faster-Whisper model size
+        required: false
+        type: choice
+        options: [tiny, base, small]
+        default: base
+      asr_transcript_asset_id:
+        description: Optional existing ASR transcript draft Asset ID (skips local ASR)
+        required: false
+        type: string
+        default: ""
+      asr_transcript_filename:
+        description: Filename of the existing ASR transcript JSON
+        required: false
+        type: string
+        default: ""
+      diarization:
+        description: Speaker backend (auto uses provider labels, CPU embedding clustering, then marked text inference)
+        required: false
+        type: choice
+        options: [auto, none, text, acoustic, embedding, pyannote, whisperx]
+        default: auto
+      content_segments:
+        description: Build transcript content segments and editing candidates
+        required: false
+        type: boolean
+        default: true
+      speaker_count:
+        description: Expected speaker count (0 = estimate from content profile)
+        required: false
+        type: string
+        default: "0"
       detect_faces:
         description: Run local sampled MediaPipe face detection
         required: true
@@ -91,9 +128,11 @@ jobs:
   stage-2:
     name: Run only the selected Stage 2 work
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    # Match the Hub's 12-hour default long-job timeout (48-hour maximum is configurable elsewhere).
+    timeout-minutes: 720
     env:
       HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
+      WHISPER_SUBPROCESS_TIMEOUT_SECONDS: ${{ vars.WHISPER_SUBPROCESS_TIMEOUT_SECONDS || '43200' }}
     steps:
       - name: Validate trusted Hub URL and job ID
         env:
@@ -137,6 +176,20 @@ jobs:
           if not re.fullmatch(r'[A-Za-z0-9._-]{1,180}\.json', os.environ.get('TRANSCRIPT_FILENAME_TO_VALIDATE', '')):
               sys.exit('TRANSCRIPT_FILENAME must be a simple JSON filename')
           PYVALIDATE
+      - name: Validate optional existing ASR transcript input
+        if: ${{ inputs.asr_transcript_asset_id != '' }}
+        env:
+          ASR_TRANSCRIPT_ASSET_ID_TO_VALIDATE: ${{ inputs.asr_transcript_asset_id }}
+          ASR_TRANSCRIPT_FILENAME_TO_VALIDATE: ${{ inputs.asr_transcript_filename }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYVALIDATE'
+          import os, re, sys
+          if not re.fullmatch(r'[A-Za-z0-9_-]{3,100}', os.environ.get('ASR_TRANSCRIPT_ASSET_ID_TO_VALIDATE', '')):
+            sys.exit('ASR_TRANSCRIPT_ASSET_ID is invalid')
+          if not re.fullmatch(r'[A-Za-z0-9._-]{1,180}\.json', os.environ.get('ASR_TRANSCRIPT_FILENAME_TO_VALIDATE', '')):
+            sys.exit('ASR_TRANSCRIPT_FILENAME must be a simple JSON filename')
+          PYVALIDATE
       - name: Register GitHub run with Media Hub
         env:
           JOB_ID: ${{ inputs.job_id }}
@@ -159,13 +212,15 @@ jobs:
           sparse-checkout: |
             .github/hub-render-scripts.tar.gz.enc
             requirements.txt
+            requirements-audio.txt
+            requirements-asr.txt
           sparse-checkout-cone-mode: false
 
       - name: Install FFmpeg and ZIP tools
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg curl zip ca-certificates
+          sudo apt-get install -y --no-install-recommends ffmpeg curl zip ca-certificates libgl1 libglib2.0-0
           ffmpeg -version | head -n 1
 
       - name: Set up Python
@@ -196,6 +251,27 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --no-cache-dir -r requirements.txt
 
+      - name: Install optional MediaPipe face / pose detectors
+        if: ${{ inputs.include_visual && (inputs.detect_faces || inputs.detect_pose) }}
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir 'mediapipe==0.10.21'
+          python -c "import cv2, mediapipe; print('OpenCV', cv2.__version__, 'MediaPipe', mediapipe.__version__)"
+
+      - name: Install lightweight audio / content dependencies
+        if: ${{ !inputs.include_visual && (inputs.asr_transcript_asset_id != '' || inputs.diarization != 'none' || inputs.content_segments || inputs.audio_metrics) && (inputs.asr_transcript_asset_id != '' || !inputs.enable_asr) }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir -r requirements-audio.txt
+
+      - name: Install local ASR dependencies only when Whisper will run
+        if: ${{ inputs.enable_asr && inputs.asr_transcript_asset_id == '' }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir -r requirements-asr.txt
+
       - name: Install CPU-only forced-alignment dependencies
         if: ${{ inputs.align_transcript }}
         env:
@@ -210,7 +286,7 @@ jobs:
             python -c "import numpy, onnxruntime; print('numpy', numpy.__version__, 'ort', onnxruntime.__version__)"
           else
             python -m pip install --no-cache-dir numpy onnxruntime
-            python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchaudio==2.6.0
+            python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple torch==2.6.0+cpu torchaudio==2.6.0+cpu
             python -c "import torch, torchaudio, onnxruntime; print('torch', torch.__version__, 'torchaudio', torchaudio.__version__, 'ort', onnxruntime.__version__)"
           fi
 
@@ -222,6 +298,8 @@ jobs:
           ALIGN_TRANSCRIPT: ${{ inputs.align_transcript }}
           TRANSCRIPT_ASSET_ID: ${{ inputs.transcript_asset_id }}
           TRANSCRIPT_FILENAME: ${{ inputs.transcript_filename }}
+          ASR_TRANSCRIPT_ASSET_ID: ${{ inputs.asr_transcript_asset_id }}
+          ASR_TRANSCRIPT_FILENAME: ${{ inputs.asr_transcript_filename }}
         run: |
           set -euo pipefail
           : "${HUB_API_TOKEN:?Missing HUB_API_TOKEN secret}"
@@ -241,8 +319,94 @@ jobs:
               -o work/reviewed-transcript.json
             test -s work/reviewed-transcript.json
           fi
+          if [[ -n "${ASR_TRANSCRIPT_ASSET_ID:-}" ]]; then
+            : "${ASR_TRANSCRIPT_FILENAME:?Missing existing ASR transcript filename}"
+            curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 120 \
+              -H "Authorization: Bearer ${HUB_API_TOKEN}" \
+              --get --data-urlencode "name=${ASR_TRANSCRIPT_FILENAME}" \
+              "${HUB_BASE_URL%/}/api/assets/${ASR_TRANSCRIPT_ASSET_ID}/download" \
+              -o work/asr-transcript.json
+            test -s work/asr-transcript.json
+          fi
 
-      - name: Run selected Stage 2 work (no ASR)
+      - name: Install selected CPU speaker backends
+        if: ${{ inputs.diarization != 'none' && inputs.diarization != 'text' && (inputs.asr_transcript_asset_id != '' || inputs.align_transcript || (inputs.enable_asr && inputs.asr_transcript_asset_id == '')) }}
+        env:
+          DIARIZATION: ${{ inputs.diarization }}
+          ALIGN_TRANSCRIPT: ${{ inputs.align_transcript }}
+          ENABLE_ASR: ${{ inputs.enable_asr }}
+          ASR_TRANSCRIPT_ASSET_ID: ${{ inputs.asr_transcript_asset_id }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          install_cpu_torch() {
+            python -m pip install --no-cache-dir \
+              --index-url https://download.pytorch.org/whl/cpu \
+              --extra-index-url https://pypi.org/simple \
+              torch==2.6.0+cpu torchaudio==2.6.0+cpu
+          }
+          case "$DIARIZATION" in
+            auto)
+              needs_embeddings=false
+              # Local Whisper has no speaker labels, and alignment can create
+              # word rows, so both paths need the embedding fallback available.
+              if [[ "$ENABLE_ASR" == "true" && -z "${ASR_TRANSCRIPT_ASSET_ID:-}" ]]; then
+                needs_embeddings=true
+              elif [[ "$ALIGN_TRANSCRIPT" == "true" ]]; then
+                needs_embeddings=true
+              elif [[ -n "${ASR_TRANSCRIPT_ASSET_ID:-}" ]]; then
+                provider_labels=$(python - work/asr-transcript.json <<'PY'
+          import json, sys
+          try:
+              with open(sys.argv[1], encoding="utf-8") as handle:
+                  payload = json.load(handle)
+              rows = []
+              if isinstance(payload, dict):
+                  rows.extend(payload.get("words") or [])
+                  for segment in payload.get("segments") or []:
+                      if isinstance(segment, dict):
+                          rows.append(segment)
+                          rows.extend(segment.get("words") or [])
+              found = any(
+                  isinstance(row, dict) and str(
+                      row.get("speaker") or row.get("speaker_id") or row.get("label") or ""
+                  ).strip()
+                  for row in rows
+              )
+              print("true" if found else "false")
+          except Exception:
+              print("false")
+          PY
+              )
+                if [[ "$provider_labels" != "true" ]]; then
+                  needs_embeddings=true
+                fi
+              fi
+              if [[ "$needs_embeddings" == "true" ]]; then
+                install_cpu_torch
+                python -m pip install --no-cache-dir 'speechbrain==1.0.2' 'onnxruntime>=1.17'
+              else
+                echo "Auto diarization has provider labels; skipping neural embedding install"
+              fi
+              ;;
+            acoustic|embedding)
+              install_cpu_torch
+              python -m pip install --no-cache-dir 'speechbrain==1.0.2' 'onnxruntime>=1.17'
+              ;;
+            pyannote)
+              install_cpu_torch
+              python -m pip install --no-cache-dir 'pyannote.audio==3.3.2'
+              ;;
+            whisperx)
+              install_cpu_torch
+              python -m pip install --no-cache-dir 'whisperx==3.3.1'
+              ;;
+            *)
+              echo "No optional neural speaker backend requested for $DIARIZATION" >&2
+              ;;
+          esac
+
+      - name: Run selected Stage 2 work
         env:
           SOURCE_ASSET_ID: ${{ inputs.asset_id }}
           INCLUDE_VISUAL: ${{ inputs.include_visual }}
@@ -256,11 +420,21 @@ jobs:
           CONTENT_PROFILE: ${{ inputs.content_profile }}
           ANALYSIS_MODE: ${{ inputs.analysis_mode }}
           TRANSCRIPT_LANGUAGE: ${{ inputs.transcript_language }}
+          ENABLE_ASR: ${{ inputs.enable_asr }}
+          ASR_MODEL: ${{ inputs.asr_model }}
+          ASR_TRANSCRIPT_ASSET_ID: ${{ inputs.asr_transcript_asset_id }}
+          DIARIZATION: ${{ inputs.diarization }}
+          CONTENT_SEGMENTS: ${{ inputs.content_segments }}
+          SPEAKER_COUNT: ${{ inputs.speaker_count }}
         run: |
           set -euo pipefail
           transcript_args=()
+          asr_args=()
           if [[ "$ALIGN_TRANSCRIPT" == "true" ]]; then
             transcript_args=(--transcript work/reviewed-transcript.json)
+          fi
+          if [[ -n "${ASR_TRANSCRIPT_ASSET_ID:-}" ]]; then
+            asr_args=(--asr-transcript work/asr-transcript.json)
           fi
           python /tmp/hub-scripts/run_hub_analysis.py \
             --input work/source.media \
@@ -268,6 +442,12 @@ jobs:
             "${transcript_args[@]}" \
             --include-visual "$INCLUDE_VISUAL" \
             --align-transcript "$ALIGN_TRANSCRIPT" \
+            --enable-asr "${ENABLE_ASR:-false}" \
+            --asr-model "${ASR_MODEL:-base}" \
+            "${asr_args[@]}" \
+            --diarization "${DIARIZATION:-auto}" \
+            --content-segments "${CONTENT_SEGMENTS:-true}" \
+            --speaker-count "${SPEAKER_COUNT:-0}" \
             --detect-faces "$DETECT_FACES" \
             --detect-pose "$DETECT_POSE" \
             --export-landmarks "${EXPORT_LANDMARKS:-false}" \
@@ -308,6 +488,9 @@ jobs:
           TRANSCRIPT_REVISION: ${{ inputs.transcript_revision }}
           INCLUDE_VISUAL: ${{ inputs.include_visual }}
           ALIGN_TRANSCRIPT: ${{ inputs.align_transcript }}
+          ENABLE_ASR: ${{ inputs.enable_asr }}
+          ASR_TRANSCRIPT_ASSET_ID: ${{ inputs.asr_transcript_asset_id }}
+          DIARIZATION: ${{ inputs.diarization }}
           HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
           HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
           GITHUB_RUN_ID: ${{ github.run_id }}
@@ -317,7 +500,15 @@ jobs:
           import json, os, pathlib
           analysis_path = pathlib.Path('out/analysis/analysis_for_llm.json')
           analysis = json.loads(analysis_path.read_text(encoding='utf-8')) if analysis_path.is_file() else {}
+          settings = analysis.get('analysis_settings') or {}
           aligned = analysis.get('aligned_transcript') or {}
+          env_supplied = bool(os.environ.get('ASR_TRANSCRIPT_ASSET_ID', ''))
+          supplied = settings.get('asr_transcript_supplied', env_supplied)
+          supplied = supplied if isinstance(supplied, bool) else env_supplied
+          local_generated = settings.get('transcription_enabled')
+          if not isinstance(local_generated, bool):
+              local_generated = os.environ.get('ENABLE_ASR') == 'true' and not supplied
+          asr_mode = settings.get('asr_mode') or ('supplied' if supplied else ('local' if local_generated else 'none'))
           result = {
               'stage': 'stage_2',
               'source_asset_id': os.environ['SOURCE_ASSET_ID'],
@@ -326,6 +517,10 @@ jobs:
               'transcript_revision': os.environ.get('TRANSCRIPT_REVISION', ''),
               'include_visual': os.environ.get('INCLUDE_VISUAL') == 'true',
               'align_transcript': os.environ.get('ALIGN_TRANSCRIPT') == 'true',
+              'enable_asr': local_generated,
+              'asr_transcript_supplied': supplied,
+              'asr_mode': asr_mode,
+              'diarization': analysis.get('speaker_diarization', {}).get('backend', os.environ.get('DIARIZATION', 'none')),
               'scene_count': len(analysis.get('scenes') or []),
               'alignment_status': aligned.get('alignment_status', 'not_requested'),
               'word_count': aligned.get('word_count', 0),

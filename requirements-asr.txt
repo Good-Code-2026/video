@@ -1,2 +1,15 @@
-faster-whisper==1.1.1
-requests==2.32.5
+# Media Hub — transcript draft and self-hosted ASR dependencies.
+#
+# The transcript workflow always needs Faster-Whisper as its local fallback.
+# Stage-2 installs this manifest only when local Whisper will actually run.
+# Supplied ASR JSON and audio/content analysis use requirements-audio.txt instead;
+# they do not need Faster-Whisper, soundfile, or torch.
+numpy>=1.26
+scipy>=1.11
+requests>=2.31
+faster-whisper>=1.0
+
+# Optional, installed by the relevant workflow step:
+#   onnxruntime>=1.17        Persian alignment / configured ReDimNet ONNX
+#   torch==2.6.0             CPU neural speaker/ASR backends (CPU wheel index)
+#   torchaudio==2.6.0        CPU alignment / SpeechBrain compatibility

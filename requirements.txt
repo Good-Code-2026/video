@@ -1,6 +1,21 @@
-# Python 3.11 CPU-only analysis environment
-numpy==1.26.4
-mediapipe==0.10.21
-opencv-contrib-python==4.10.0.84
-scenedetect==0.6.4
-requests==2.32.5
+# Media Hub — base Stage-2 visual analysis dependencies.
+#
+# These packages are sufficient for sampled OpenCV metrics, OpenCV scene-cut
+# fallback detection, VAD/loudness, content segmentation, and the P3 editing
+# extractors. SceneDetect is optional when already installed. Optional
+# MediaPipe and neural speaker/alignment backends are installed by the workflow
+# only when their corresponding inputs are selected.
+numpy>=1.26
+scipy>=1.11
+requests>=2.31
+
+# opencv-contrib-python also satisfies MediaPipe's OpenCV dependency when the
+# optional detector step is enabled.  The GitHub runner installs libgl1/libglib.
+opencv-contrib-python>=4.8
+pillow>=10.0
+
+# Audio-only/content jobs use requirements-audio.txt instead of this visual
+# manifest. Optional, installed conditionally by hub-analysis-stage.yml:
+#   mediapipe>=0.10.14       face/pose landmarks (OpenCV Haar remains fallback)
+#   onnxruntime>=1.17        Persian alignment and optional ReDimNet ONNX
+#   torch/torchaudio         CPU ECAPA, pyannote, WhisperX, or English alignment

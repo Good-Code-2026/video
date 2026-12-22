@@ -1,0 +1,6 @@
+# Lightweight Stage-2 audio/content dependencies.
+# No Faster-Whisper, torch, MediaPipe, or speaker model is required for
+# supplied transcripts, segment-only analysis, VAD, or content extraction.
+numpy>=1.26
+scipy>=1.11
+requests>=2.31

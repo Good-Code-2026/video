@@ -77,7 +77,7 @@ jobs:
                    -out "$TMP_DIR/scripts.tar.gz" \
                    -pass env:HUB_SCRIPTS_PASSWORD 2>"$TMP_DIR/err.log" \
                  && tar -xzf "$TMP_DIR/scripts.tar.gz" -C "$TMP_DIR" 2>>"$TMP_DIR/err.log"; then
-                SCRIPTS_COUNT="$(find "$TMP_DIR" -maxdepth 1 -type f \( -name '*.sh' -o -name '*.py' \) | wc -l | tr -d ' ')"
+                SCRIPTS_COUNT="$(find "$TMP_DIR" -maxdepth 1 -type f \( -name '*.sh' -o -name '*.py' -o -name '*.mjs' \) | wc -l | tr -d ' ')"
                 SCRIPTS_OK="true"
                 echo "Decrypted hub-render-scripts bundle OK ($SCRIPTS_COUNT scripts)"
               else
