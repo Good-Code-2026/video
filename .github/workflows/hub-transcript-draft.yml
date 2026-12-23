@@ -37,8 +37,7 @@ jobs:
   transcript-draft:
     name: Generate a reviewable transcript draft only
     runs-on: ubuntu-24.04
-    # Match the Hub's 12-hour default long-job timeout.
-    timeout-minutes: 720
+    timeout-minutes: 180
     env:
       HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
     steps:
@@ -87,13 +86,12 @@ jobs:
             --data "$payload" \
             "${HUB_BASE_URL%/}/api/callback/jobs/${JOB_ID}")
           python3 -c 'import json,sys; d=json.load(sys.stdin); j=d.get("job") or {}; s=j.get("status"); sys.exit("Hub job is not active: "+str(s) if s not in ("running","waiting_callback") else 0)' <<<"$response"
-      - name: Checkout protected bundle and transcription dependencies only
+      - name: Checkout protected bundle only
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: |
             .github/hub-render-scripts.tar.gz.enc
-            requirements-asr.txt
           sparse-checkout-cone-mode: false
 
       - name: Install FFmpeg and Python tooling
@@ -107,10 +105,9 @@ jobs:
         uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.11'
-          cache: pip
-          cache-dependency-path: requirements-asr.txt
 
       - name: Decrypt protected Hub scripts
+        id: scripts
         env:
           HUB_SCRIPTS_PASSWORD: ${{ secrets.HUB_SCRIPTS_PASSWORD }}
         run: |
@@ -124,36 +121,42 @@ jobs:
           tar -xzf /tmp/hub-render-scripts.tar.gz -C /tmp/hub-scripts
           test -f /tmp/hub-scripts/hub_transcribe.py
           test -f /tmp/hub-scripts/transcribe.py
+          echo "key=$(sha256sum /tmp/hub-scripts/requirements-transcript.txt | cut -c1-20)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Python packages and speech models
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+          key: hub-transcript-${{ runner.os }}-${{ steps.scripts.outputs.key }}
 
       - name: Install Whisper fallback and subtitle downloader
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          python -m pip install --no-cache-dir -r requirements-asr.txt yt-dlp
+          python -m pip install --disable-pip-version-check -q --require-hashes -r /tmp/hub-scripts/requirements-transcript.txt
+          python -c 'import sys; sys.path.insert(0, "/tmp/hub-scripts"); import hub_transcribe, transcribe, va_language, va_media'
 
       - name: Download source media from the Hub
         env:
           HUB_BASE_URL: ${{ vars.HUB_PUBLIC_BASE_URL }}
           HUB_API_TOKEN: ${{ secrets.HUB_API_TOKEN }}
-          ASSET_ID: ${{ inputs.asset_id }}
+          SOURCE_ASSET_ID: ${{ inputs.asset_id }}
         run: |
           set -euo pipefail
           : "${HUB_API_TOKEN:?Missing HUB_API_TOKEN secret}"
-          mkdir -p work out
-          curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 1800 \
-            -H "Authorization: Bearer ${HUB_API_TOKEN}" \
-            "${HUB_BASE_URL%/}/api/assets/${ASSET_ID}/download?name=input.mp4" \
-            -o work/source.media
-          test -s work/source.media
+          bash /tmp/hub-scripts/stage2_ci.sh fetch-source
 
-      - name: Extract mono audio for transcription
+      - name: Choose the original audio track and extract it
+        env:
+          TRANSCRIPT_LANGUAGE: ${{ inputs.language }}
+          DETECT_LANGUAGE: ${{ !inputs.whisper_only }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_ASR_MODELS: ${{ vars.GEMINI_ASR_MODELS }}
         run: |
-          set -euo pipefail
-          ffprobe -v error -select_streams a:0 -show_entries stream=codec_type \
-            -of default=noprint_wrappers=1:nokey=1 work/source.media | grep -q audio
-          ffmpeg -hide_banner -loglevel error -y -i work/source.media \
-            -vn -ac 1 -ar 16000 -c:a pcm_s16le work/audio.wav
-          test -s work/audio.wav
+          python /tmp/hub-scripts/va_media.py --input work/source.media --out work/audio.wav \
+            --info work/audio-track.json --transcript-language "$TRANSCRIPT_LANGUAGE"
 
       - name: Generate transcript draft (stop before alignment/analysis)
         env:
@@ -168,7 +171,6 @@ jobs:
           GEMINI_ASR_MODELS: ${{ vars.GEMINI_ASR_MODELS }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           WHISPER_FALLBACK_MODEL: ${{ vars.WHISPER_FALLBACK_MODEL }}
-          WHISPER_SUBPROCESS_TIMEOUT_SECONDS: ${{ vars.WHISPER_SUBPROCESS_TIMEOUT_SECONDS || '43200' }}
         run: |
           set -euo pipefail
           EXTRA_ARGS=()
@@ -180,6 +182,7 @@ jobs:
           fi
           python /tmp/hub-scripts/hub_transcribe.py \
             --audio work/audio.wav \
+            --audio-track-info work/audio-track.json \
             --language "$TRANSCRIPT_LANGUAGE" \
             --asset-id "$ASSET_ID" \
             --hub-base-url "$HUB_BASE_URL" \

@@ -1,32 +1,10 @@
 {
-  "version": "hub-runner-v2-6e2b9b20b8d1",
-  "bundle_sha": "6e2b9b20b8d1",
-  "scripts_sha": "d6fc429edadc2587",
-  "workflows_sha": "9205f6e44ce251f1",
-  "root_files_sha": "71bd621ee19a06ac",
-  "scripts_count": 15,
+  "version": "hub-runner-v2-3eff8f79077c",
+  "bundle_sha": "3eff8f79077c",
+  "scripts_sha": "a5c86688f5fd3e5c",
+  "workflows_sha": "9320417683eee058",
+  "scripts_count": 36,
   "workflows_count": 7,
-  "root_files_count": 3,
-  "root_files": [
-    {
-      "name": "requirements.txt",
-      "path": "requirements.txt",
-      "size": 1043,
-      "sha256": "2e74998c7e04bc92"
-    },
-    {
-      "name": "requirements-audio.txt",
-      "path": "requirements-audio.txt",
-      "size": 236,
-      "sha256": "47532316efbed12c"
-    },
-    {
-      "name": "requirements-asr.txt",
-      "path": "requirements-asr.txt",
-      "size": 698,
-      "sha256": "a83754d51a92af60"
-    }
-  ],
   "workflow_files": [
     "render-generic.yml",
     "render-remotion.yml",
@@ -50,10 +28,31 @@
     "hub_transcribe.py",
     "run_hub_analysis.py",
     "merge_results.py",
-    "analysis_core.py",
-    "diarization.py"
+    "va_common.py",
+    "va_media.py",
+    "va_providers.py",
+    "va_language.py",
+    "va_sound.py",
+    "va_speakers.py",
+    "va_text.py",
+    "va_asr.py",
+    "va_talk.py",
+    "va_speech.py",
+    "va_package.py",
+    "va_finish.py",
+    "va_pyannote.py",
+    "va_picture.py",
+    "va_shots.py",
+    "va_meaning.py",
+    "va_validate.py",
+    "query.py",
+    "stage2_ci.sh",
+    "requirements-analysis.txt",
+    "requirements-align-en.txt",
+    "requirements-diarize.txt",
+    "requirements-transcript.txt"
   ],
   "synced_repo": "Good-Code-2026/video",
   "synced_branch": "master",
-  "synced_at": "2026-12-22T19:43:41.654Z"
+  "synced_at": "2026-12-23T18:00:08.498Z"
 }
